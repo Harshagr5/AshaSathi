@@ -1,0 +1,51 @@
+"""Generate synthetic spoken examples for the browser call simulator."""
+import argparse
+import asyncio
+import io
+from pathlib import Path
+import wave
+
+from app.config import Settings
+from app.providers import Gnani, ProviderError
+
+
+EXAMPLES = (
+    ('hema-schedule', 'hi-IN', 'Vasudha', 'आज गर्भावस्था की विजिट के लिए मुझे किसके घर जाना है?'),
+    ('hema-report', 'hi-IN', 'Vasudha', 'आज रीना के घर आठ पर विजिट की। बीपी एक सौ अठारह बटे अठहत्तर है। वजन उनसठ किलो है। परिवार ने कोई नई परेशानी नहीं बताई।'),
+    ('hi-confirm', 'hi-IN', 'Vasudha', 'हाँ, सही है। सेव कर दो।'),
+    ('rekha-schedule', 'gu-IN', 'Tarika', 'આજે ગર્ભાવસ્થાની તપાસ માટે કોના ઘરે જવાનું છે?'),
+    ('rekha-report', 'gu-IN', 'Tarika', 'આજે કાવ્યાના ઘર નંબર પાંચ પર ગર્ભાવસ્થાની નિયમિત મુલાકાત લીધી. કોઈ નવી તકલીફ જણાવી નથી.'),
+    ('gu-confirm', 'gu-IN', 'Tarika', 'હા, સાચું છે. સાચવી દો.'),
+    ('madhuri-concern', 'hi-IN', 'Kalpana', 'आज आरुष के घर सात पर विजिट की। उसकी माँ ने बताया कि बच्चा दूध नहीं पी रहा और पहले से कम सक्रिय है।'),
+)
+
+
+async def generate(force=False):
+    settings = Settings(tts_model='timbre-v3.0')
+    if not settings.gnani_api_key:
+        raise ValueError('Set ASHA_GNANI_API_KEY in .env before generating speech examples.')
+    provider = Gnani(settings)
+    output = Path(__file__).resolve().parents[1] / 'frontend/dist/assets/showcase-audio-v2'
+    output.mkdir(parents=True, exist_ok=True)
+    for name, language, voice, text in EXAMPLES:
+        path = output / (name + '.wav')
+        if path.exists() and not force:
+            print('Already exists:', path.name)
+            continue
+        data = await provider.synthesize(text, language, voice=voice, sample_rate=48000)
+        with wave.open(io.BytesIO(data), 'rb') as audio:
+            seconds = audio.getnframes() / audio.getframerate()
+            if not 0 < seconds <= 30:
+                raise ValueError('Generated example exceeds the audio-turn duration limit.')
+        path.write_bytes(data)
+        print('Generated:', path.name)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--force', action='store_true', help='Regenerate existing example files.')
+    arguments = parser.parse_args()
+    try:
+        asyncio.run(generate(arguments.force))
+    except (ProviderError, ValueError, wave.Error):
+        raise SystemExit('Audio generation failed. Check speech configuration, credits and output format.')
