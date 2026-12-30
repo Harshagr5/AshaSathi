@@ -58,6 +58,14 @@ The original film used local Qwen2.5-32B-Instruct-AWQ. An OpenAI-compatible serv
 
 FastAPI validates structured plans and queries worker-scoped SQLite records. Only confirmation saves a visit and creates review entries. If interpretation fails, limited local commands cover common schedule questions, expected numeric BP and weight answers and straightforward confirmations or cancellations. Unsupported updates leave the draft unchanged. Speech recognition and synthesis still require connectivity.
 
+## Hands-free use and latency
+
+Hands-free listening stops after saving by default. Select **Keep listening after saving for another visit** before starting to continue after a confirmed save. Cancellation, ending the session and idle timeout still stop the microphone.
+
+Short answers use a 1.05-second silence threshold and longer speech uses 1.3 seconds. The browser trims trailing silence before uploading a complete WAV turn. The server reuses connections and caches only standard collection questions in memory. Exact schedule requests and clear numeric replies to the active measurement question can skip remote intent extraction.
+
+The audio endpoint reports recognition and turn-processing durations in the `Server-Timing` response header. The speech endpoint reports generation time and `X-Prompt-Cache`. The live latency check measures from sample upload through receipt of the reply audio. It excludes recording time, silence detection and playback.
+
 ## Verification
 
 ```bash
@@ -69,6 +77,7 @@ Optional live checks use fictional inputs and API credits.
 
 ```bash
 python -m scripts.check_gnani_stack
+python -m scripts.check_voice_latency --reports
 python -m scripts.check_evon --all --paraphrase --controls
 ```
 

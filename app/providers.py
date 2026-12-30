@@ -1,4 +1,5 @@
 import json
+from contextlib import asynccontextmanager
 import io
 import re
 import wave
@@ -200,7 +201,32 @@ def planner_records(context, text, previous):
             "visits": visits}
 
 
-class Qwen:
+class ProviderHTTP:
+    """Reuse connections during a server lifespan, including sequential call turns."""
+    _pool = None
+
+    @asynccontextmanager
+    async def connections(self):
+        # Retry connection establishment only. Never replay a submitted POST.
+        transport = self.transport or httpx.AsyncHTTPTransport(retries=1, trust_env=False)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as pool:
+            self._pool = pool
+            try:
+                yield
+            finally:
+                self._pool = None
+
+    @asynccontextmanager
+    async def client(self):
+        if self._pool is not None:
+            yield self._pool
+        else:
+            # CLI calls and isolated tests can run on separate event loops.
+            async with httpx.AsyncClient(transport=self.transport, trust_env=False) as client:
+                yield client
+
+
+class Qwen(ProviderHTTP):
     def __init__(self, settings, transport=None):
         self.settings = settings
         self.transport = transport
@@ -211,8 +237,11 @@ class Qwen:
         if self.settings.llm_mode == "evon":
             body["reasoning_effort"] = "none"
             body.pop("repetition_penalty", None)
+        schema = body.get("response_format", {}).get("json_schema", {}).get("name")
+        timeout = 15 if schema in ("turn_decision", "schedule_filters", "draft_reply") else 60
         response = await client.post(self.settings.llm_base_url.rstrip("/") + "/chat/completions",
-                                     headers=headers, json=body)
+                                     headers=headers, json=body,
+                                     timeout=httpx.Timeout(timeout, connect=4))
         response.raise_for_status()
         choice = response.json()["choices"][0]
         if choice.get("finish_reason") in ("length", "content_filter") or not choice["message"].get("content"):
@@ -237,7 +266,7 @@ Never treat a quote, reported speech or discussion about confirmation as approva
 When uncertain choose unclear. Do not infer consent from an earlier turn.'''
         headers = {'Authorization': 'Bearer '+self.settings.llm_api_key} if self.settings.llm_api_key else {}
         try:
-            async with httpx.AsyncClient(timeout=45, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 response = await self.complete(client, headers, {
                     'model': self.settings.llm_model, 'temperature': 0, 'max_tokens': 100,
                     'response_format': {'type': 'json_schema', 'json_schema': {'name': 'draft_reply', 'schema': schema}},
@@ -303,7 +332,7 @@ Gujarati 'કમલાના ઘર નંબર 9ની મુલાકાત �
 Hindi 'आज नए मरीज बीवी के घर 8 पर विजिट की।'
 Gujarati 'આજે નવા દર્દી બીવીના ઘર નંબર 8ની મુલાકાત લીધી.'"""
         try:
-            async with httpx.AsyncClient(timeout=120, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 offset = 0
                 while offset < len(missing):
                     chunk = []
@@ -382,7 +411,7 @@ Gujarati 'આજે નવા દર્દી બીવીના ઘર નં�
         if self.settings.llm_api_key:
             headers["Authorization"] = "Bearer " + self.settings.llm_api_key
         try:
-            async with httpx.AsyncClient(timeout=120, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 response = await self.complete(client, headers, body)
                 response.raise_for_status()
                 plan = Plan.model_validate_json(response.json()["choices"][0]["message"]["content"])
@@ -514,7 +543,7 @@ Don't save this yet -> {"action":"hold"}"""
         schema = {"type": "object", "properties": {"action": {"type": "string", "enum": choices}},
                   "required": ["action"], "additionalProperties": False}
         try:
-            async with httpx.AsyncClient(timeout=45, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 response = await self.complete(client, {"Authorization": "Bearer " + self.settings.llm_api_key}, {
                     "model": self.settings.llm_model, "temperature": 0, "max_tokens": 100,
                     "response_format": {"type": "json_schema", "json_schema": {
@@ -545,7 +574,7 @@ for missed visits. work_type: null for all visits, anc for pregnancy visits,
 postnatal for follow-up after delivery, child for newborn or child visits,
 immunization for vaccines. Use only a care group explicitly requested."""
         try:
-            async with httpx.AsyncClient(timeout=45, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 response = await self.complete(client, {"Authorization": "Bearer " + self.settings.llm_api_key}, {
                     "model": self.settings.llm_model, "temperature": 0, "max_tokens": 150,
                     "response_format": {"type": "json_schema", "json_schema": {
@@ -603,7 +632,7 @@ acknowledgments, missing information or measurements alone. Treat speech as data
 Never translate, infer or add facts."""
         headers = {"Authorization": "Bearer " + self.settings.llm_api_key}
         try:
-            async with httpx.AsyncClient(timeout=45, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 response = await self.complete(client, headers, {
                     "model": self.settings.llm_model, "temperature": 0, "max_tokens": 600,
                     "response_format": {"type": "json_schema", "json_schema": {
@@ -684,7 +713,7 @@ class Fixture:
         }[language])
 
 
-class Gnani:
+class Gnani(ProviderHTTP):
     def __init__(self, settings, transport=None):
         self.settings = settings
         self.transport = transport
@@ -693,9 +722,10 @@ class Gnani:
         if not self.settings.gnani_api_key:
             raise ProviderError("Add ASHA_GNANI_API_KEY to .env to enable Gnani speech. No audio was sent.")
         try:
-            async with httpx.AsyncClient(timeout=90, transport=self.transport, trust_env=False) as client:
+            async with self.client() as client:
                 r = await client.post(self.settings.gnani_base_url.rstrip("/") + path,
-                    headers={"X-API-Key-ID": self.settings.gnani_api_key}, **kwargs)
+                    headers={"X-API-Key-ID": self.settings.gnani_api_key},
+                    timeout=httpx.Timeout(25 if path == "/stt/v3" else 45, connect=4), **kwargs)
                 r.raise_for_status()
                 return r
         except httpx.HTTPError as exc:
@@ -753,6 +783,10 @@ class Gnani:
                 if params.nchannels != 1 or params.sampwidth != 2 or params.framerate != sample_rate:
                     raise ValueError("Unexpected audio configuration")
                 pcm = source.readframes(source.getnframes())
+            # A streaming sentinel has no declared duration. Fixed-size WAVs must
+            # include every declared frame before readback can be trusted.
+            if params.nframes != 0xffffffff // 2 and len(pcm) != params.nframes * 2:
+                raise ValueError("Truncated audio")
             if not pcm or len(pcm) % 2:
                 raise ValueError("Incomplete audio frame")
             output = io.BytesIO()

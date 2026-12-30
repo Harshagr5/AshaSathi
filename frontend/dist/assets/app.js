@@ -281,6 +281,7 @@
     $('hands-free').disabled=!state.handsFree&&(!available||state.busy||state.recording);
     $('hands-free').setAttribute('aria-pressed',String(state.handsFree));
     $('hands-free-label').textContent=state.handsFree?'End conversation':'Start hands-free';
+    $('continue-visits').disabled=locked;
     $('record').disabled=!available||state.busy||state.handsFree;
     $('send-turn').disabled=!available||locked;
     $('utterance').disabled=!available||locked;
@@ -344,14 +345,19 @@
   async function acceptReply(result,{speakReply=true,waitForEnd=false,speechRun=null}={}) {
     if(result.limited_mode)notice('voice-notice','Limited mode · Local commands only. Check the reply before continuing.');
     addMessage('assistant',result.text,result.state);renderDraft(result);
-    if(result.state==='confirmed'&&(state.anm||workerPortal)){try{await loadOverview();}catch{notice('voice-notice','Your visit was saved. Refresh the dashboard to reload the records.');}}
+    const refresh=result.state==='confirmed'&&(state.anm||workerPortal)
+      ? loadOverview().catch(()=>notice('voice-notice','Your visit was saved. Refresh the dashboard to reload the records.'))
+      : null;
     setVoiceState('','Reply ready');$('voice-title').innerHTML=result.state==='awaiting_confirmation'?'A moment to check.<br>Then we remember.':'One less thing<br>to keep in your head.';
     $('voice-caption').textContent=result.state==='awaiting_confirmation'?'Check the record, then confirm or tell us what to change.':'Ask another question, or report your next visit.';
     if(result.state==='collecting'){
       $('voice-title').textContent='A few details to complete.';
       $('voice-caption').textContent=result.text;
     }
-    if(speakReply&&(speechRun===null||(state.handsFree&&speechRun===state.conversationRun)))return speak(result.text,waitForEnd);
+    const playback=speakReply&&(speechRun===null||(state.handsFree&&speechRun===state.conversationRun))
+      ? speak(result.text,waitForEnd) : false;
+    const [played]=await Promise.all([playback,refresh]);
+    return played;
   }
   async function submitText(text) {
     if(!text?.trim()||!state.worker||state.busy||state.recording)return;
@@ -369,7 +375,7 @@
     const form=new FormData();form.append('file',blob,'voice-turn.wav');
     try{const result=await request(`/sessions/${state.worker.session_id}/audio`,{method:'POST',session:state.worker,body:form});if(result.transcript?.trim())addMessage('user',result.transcript);
       const active=run===null||(state.handsFree&&run===state.conversationRun);
-      resume=await acceptReply(result,{speakReply:active,waitForEnd:run!==null,speechRun:run});completed=['confirmed','cancelled'].includes(result.state);
+      resume=await acceptReply(result,{speakReply:active,waitForEnd:run!==null,speechRun:run});completed=result.state==='cancelled'||(result.state==='confirmed'&&!$('continue-visits').checked);
     }
     catch(error){notice('voice-notice',error.message,true);setVoiceState('','Please try again');}
     finally{state.busy=false;
@@ -397,6 +403,7 @@
     capture.context.close().catch(()=>{});
   }
   function endHandsFree(label='Conversation ended · microphone off') {
+    $('continue-visits').checked=false;
     state.handsFree=false;state.conversationRun++;state.recording=false;
     clearTimeout(state.resumeTimer);stopPlayback();
     if(state.capture?.handsFree){const capture=state.capture;state.capture=null;releaseCapture(capture);}

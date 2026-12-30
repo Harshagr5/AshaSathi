@@ -256,3 +256,10 @@ test('a serious first report precedes repeat overdue visits and older serious re
   assert.deepEqual([...h.get('concerns').innerHTML.matchAll(/data-review="(\d+)"/g)].map(m=>m[1]),['3','2','0','1']);
   assert.match(h.get('signals').innerHTML,/Review first · 2/);
 });
+test('ASHA can opt in to a second visit after the saved reply finishes',async()=>{
+ const h=harness();h.get('continue-visits').checked=true;await h.start();
+ h.result({state:'confirmed',text:'Saved',transcript:'Yes'});
+ h.feed(.5,.1);h.feed(1.4,0);await settle();h.audios[0].end();await settle();await h.resume();
+ assert.equal(h.stopped(),0);await h.click('hands-free');assert.equal(h.stopped(),1);
+ assert.equal(h.get('continue-visits').checked,false);
+});

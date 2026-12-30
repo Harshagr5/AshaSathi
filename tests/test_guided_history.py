@@ -388,3 +388,26 @@ def test_mobile_number_masked_before_planning_and_storage(tmp_path):
     turn(client, path, headers, 'Reena, +91 98765 43210, BP 118/78, weight 59')
     for resource in ('/draft', '/conversation'):
         assert '98765' not in client.get(path + resource, headers=headers).text
+
+
+@pytest.mark.parametrize('name', ['Meena', 'मीना', 'મીનાના'])
+def test_explicit_patient_switch_after_single_person_schedule(tmp_path, name):
+    app, client, path, headers, planner = setup(tmp_path,
+        {'intent': 'schedule'},
+        {'intent': 'report', 'patient_id': 'p-03', 'visit': {'visit_type': 'child', 'observations': 'Routine'}})
+    schedule = turn(client, path, headers, "Today's visits")
+    assert [t["patient_id"] for t in schedule["tasks"]] == ['p-01']
+    session_id = path.split('/')[-1]
+    assert app.state.store.focus(session_id)['patient_id'] == 'p-01'
+    original_plan = planner.plan
+
+    async def check_context(text, context, language, previous=None):
+        assert context['focus'] == {'patient_id': None, 'history_query': None}
+        return await original_plan(text, context, language, previous)
+
+    planner.plan = check_context
+    draft = turn(client, path, headers, f'{name} house 21 routine visit')
+    assert draft['state'] == 'awaiting_confirmation'
+    assert draft['proposed']['patient_id'] == 'p-03'
+    assert turn(client, path, headers, 'confirm')['state'] == 'confirmed'
+    assert app.state.store.focus(session_id)['patient_id'] == 'p-03'

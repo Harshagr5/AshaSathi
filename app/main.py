@@ -1,4 +1,6 @@
 import io
+from contextlib import AsyncExitStack, asynccontextmanager
+from time import perf_counter
 import secrets
 import wave
 from pathlib import Path
@@ -11,7 +13,7 @@ from app.config import Settings
 from app.db import Store
 from app.priority import priority_reason
 from app.models import ANMLogin, Confirm, Login, Review, Speech, TextTurn
-from app.providers import Evon, Fixture, Gnani, LANGUAGES, ProviderError, Qwen, SAMPLES
+from app.providers import Evon, Fixture, Gnani, LANGUAGES, ProviderError, ProviderHTTP, Qwen, SAMPLES
 from app.service import Service, collection_question, mask_mobile_numbers
 
 
@@ -23,7 +25,15 @@ def create_app(settings=None, planner=None, gnani=None):
     service = Service(store, planner, settings.llm_mode)
     gnani = gnani or Gnani(settings)
 
-    app = FastAPI(title="AshaSathi prototype", version="0.1.0", description=(
+    @asynccontextmanager
+    async def lifespan(app):
+        async with AsyncExitStack() as stack:
+            for provider in (planner, gnani):
+                if isinstance(provider, ProviderHTTP):
+                    await stack.enter_async_context(provider.connections())
+            yield
+
+    app = FastAPI(lifespan=lifespan, title="AshaSathi prototype", version="0.1.0", description=(
         "Synthetic data only. Worker-scoped records, confirmed visit entry, schedules, "
         "evidence-backed concern flags for ANM review, and Gnani STT/TTS adapters. "
         "Fixture mode uses exact examples, not a running LLM. Telephone carrier integration is a separate next step."))
@@ -156,7 +166,7 @@ def create_app(settings=None, planner=None, gnani=None):
         return result
 
     @app.post("/sessions/{sid}/audio", tags=["Gnani speech"])
-    async def audio(file: UploadFile = File(...), session=Depends(worker)):
+    async def audio(response: Response, file: UploadFile = File(...), session=Depends(worker)):
         data = await file.read(10*1024*1024+1)
         await file.close()
         if len(data) > 10*1024*1024:
@@ -171,22 +181,43 @@ def create_app(settings=None, planner=None, gnani=None):
                     raise ValueError("truncated")
         except (wave.Error, EOFError, ValueError) as exc:
             raise HTTPException(422, "Use mono 16-bit PCM WAV audio, longer than 0 and no more than 30 seconds.") from exc
+        started = perf_counter()
         if hasattr(gnani, "recognize"):
             speech = await gnani.recognize(data, "turn.wav", session["language"])
         else:
             speech = {"transcript": await gnani.transcribe(data, "turn.wav", session["language"])}
+        recognized = perf_counter()
+        timing = f"stt;dur={(recognized-started)*1000:.1f}"
+        response.headers["Server-Timing"] = timing
+        response.headers["Cache-Control"] = "no-store"
         transcript = mask_mobile_numbers(speech["transcript"])
         if speech.get("truncated") or not transcript.strip():
             return {"transcript": "", "speech": {k:v for k,v in speech.items() if k!="transcript"},
                     **service.speech_retry(session, speech.get("truncated", False))}
         result = await service.turn(session, transcript)
+        response.headers["Server-Timing"] = timing + f", turn;dur={(perf_counter()-recognized)*1000:.1f}"
         return {"transcript": transcript, "speech": {k:v for k,v in speech.items() if k!="transcript"}, **result}
+
+    # Only fixed prompts can be reused. No patient or arbitrary user audio is cached.
+    prompts = {(lang, collection_question(field, lang)) for lang in LANGUAGES for field in (
+        "observations", "blood_pressure", "repeat_bp", "bp_systolic", "bp_diastolic", "weight_kg")}
+    prompt_audio = {}
 
     @app.post("/sessions/{sid}/speech", tags=["Gnani speech"])
     async def speech(body: Speech, session=Depends(worker)):
-        text, = await service.localize_values([body.text], session["language"])
-        data = await gnani.synthesize(text, session["language"])
-        return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+        start = perf_counter()
+        key = (session["language"], body.text)
+        hit = key in prompt_audio
+        if hit:
+            data = prompt_audio[key]
+        else:
+            text, = await service.localize_values([body.text], session["language"])
+            data = await gnani.synthesize(text, session["language"])
+            if key in prompts and len(data) <= 1_000_000:
+                prompt_audio[key] = data
+        return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store",
+            "Server-Timing": f"speech;dur={(perf_counter()-start)*1000:.1f}",
+            "X-Prompt-Cache": "hit" if hit else "miss"})
 
     @app.post("/anm/sessions", tags=["ANM"])
     def anm_login(body: ANMLogin):

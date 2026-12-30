@@ -56,3 +56,6 @@ body[data-portal="anm"] .flag-list {max-height:580px}
 .flag-card.review-first {border-left:4px solid #b02f36;background:#fff9f7}
 .urgent-label {color:#942632;font-weight:700;margin-bottom:8px}
 .queue-switch [data-queue="priority"][aria-pressed="true"] {background:#942632;color:white}
+
+.continue-option {display:flex;align-items:center;justify-content:center;gap:9px;padding:10px 14px;font-size:15px;line-height:1.4;cursor:pointer}
+.continue-option input[type=checkbox] {width:18px;height:18px;flex:none;accent-color:#245444;margin:0}

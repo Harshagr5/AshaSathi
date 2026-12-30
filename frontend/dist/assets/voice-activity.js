@@ -4,7 +4,7 @@
   class VoiceActivityDetector {
     constructor(rate, options={}) {
       this.rate=rate;
-      this.options={silence:1.3, minSpeech:0.15, preRoll:0.25, maxTurn:28, ...options};
+      this.options={silence:1.3, shortSilence:1.05, tail:0.24, minSpeech:0.15, preRoll:0.25, maxTurn:28, ...options};
       this.reset();
     }
     reset() {
@@ -23,7 +23,14 @@
         this.active=true;this.chunks=this.pre;this.samples=this.preSamples;this.pre=[];this.preSamples=0;
       } else {this.chunks.push(chunk);this.samples+=chunk.length;}
       if(speech){this.voiced+=seconds;this.quiet=0;}else this.quiet+=seconds;
-      if(this.quiet>=this.options.silence||this.samples/this.rate>=this.options.maxTurn) {
+      // Give longer reports room for a pause. Short answers can end earlier.
+      const endPause=this.voiced<=1.2?Math.min(this.options.silence,this.options.shortSilence):this.options.silence;
+      if(this.quiet>=endPause||this.samples/this.rate>=this.options.maxTurn) {
+        // Only trim from the final silent run. Never remove an internal pause.
+        let excess=(this.quiet-this.options.tail)*this.rate;
+        while(this.chunks.length && excess>=this.chunks[this.chunks.length-1].length){
+          excess-=this.chunks.pop().length;
+        }
         const turn=this.voiced>=this.options.minSpeech?this.chunks:null;
         this.reset();return turn;
       }

@@ -13,7 +13,7 @@ from app.date_text import natural_dates
 from app.dialogue import cancellation_is_negated, is_cancellation, is_confirmation, confirmation_needs_caution
 from app.priority import priority_reason
 from app.limited import LocalCommands
-from app.providers import ProviderError
+from app.providers import Evon, ProviderError
 from app.models import Flag, HistoryQuery, Plan, Visit
 from app.localization import known_translation, needs_translation
 
@@ -336,10 +336,24 @@ class Service:
         context = self.store.context(session["worker_id"])
         context["conversation"] = self.store.conversation(sid)
         context["focus"] = self.store.focus(sid)
+        # A schedule or lookup can establish pronoun context. Never carry that
+        # patient or their history filters into an explicitly different case.
+        focused = context["focus"].get("patient_id")
+        if focused and not pending:
+            utterance = norm(text)
+            if any(p["id"] != focused and any(name and norm(name) in utterance
+                   for name in [p["id"], p["name"], *p["names"]]) for p in context["patients"]):
+                context["focus"] = {"patient_id": None, "history_query": None}
+                self.store.set_focus(sid, None)
         previous = {"plan": json.loads(pending["payload"]), "transcript": pending["transcript"],
                     "stage": pending["stage"], "asked_field": pending["asked_field"]} if pending else None
         action = "other"
-        if semantic:
+        plan = None
+        # Exact schedule requests and answers to a single pending measurement
+        # can follow the same validation path without a remote classification.
+        if isinstance(self.planner, Evon) and (not pending or pending["stage"] == "collecting"):
+            plan = await LocalCommands().plan(text, context, language, previous)
+        if semantic and plan is None:
             action = await self.planner.turn_decision(text, language, previous, context["focus"])
             if pending and action == "confirm" and pending["stage"] == "awaiting_confirmation" and not confirmation_needs_caution(text):
                 return self.confirm(session, pending["id"], pending["revision"])
@@ -358,7 +372,6 @@ class Service:
             if await self.planner.confirms_draft(text, language, previous):
                 return self.confirm(session, pending['id'], pending['revision'])
         reading = action in ("history", "blood_pressure", "weight_kg", "gestational_weeks", "hemoglobin_g_dl")
-        plan = None
         if action == "schedule" and not any(
             norm(name) in norm(text) for patient in context["patients"] for name in patient["names"] if name
         ):
@@ -549,8 +562,12 @@ class Service:
         if visit.get("next_visit_date"):
             text += message(language, f" Next visit {visit['next_visit_date']}.", f" अगली विजिट {visit['next_visit_date']}।", f" આગામી મુલાકાત {visit['next_visit_date']}.")
         if visit.get("flags"):
-            text += message(language, " Flagged for ANM review: ", " ANM समीक्षा के लिए चिन्हित: ", " ANM સમીક્ષા માટે ચિહ્નિત: ")
-            text += "; ".join(f["reason"] for f in visit["flags"])
+            reasons = [f["reason"] for f in visit["flags"]
+                       if norm(f["reason"]).rstrip(".।") not in norm(visit["observations"])]
+            text += message(language, " Flagged for ANM review", " ANM समीक्षा के लिए चिन्हित", " ANM સમીક્ષા માટે ચિહ્નિત")
+            if reasons:
+                text += ": " + ". ".join(dict.fromkeys(reasons))
+            text = text.rstrip("।. ") + ("।" if language == "hi-IN" else ".")
         return text
 
     async def save_draft(self, session, plan, source, pending):

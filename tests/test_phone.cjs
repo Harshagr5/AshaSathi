@@ -15,7 +15,7 @@ function harness(){
  class Audio{constructor(){audios.push(this);}async play(){}pause(){}end(){this.onended?.();}}
  const response=value=>({ok:true,headers:{get:()=> 'application/json'},json:async()=>value});
  vm.runInNewContext(fs.readFileSync('frontend/dist/assets/phone.js','utf8'),{
-  document:{getElementById:get,createElement:element},window:{addEventListener(){}},
+  document:{getElementById:get,createElement:element,addEventListener(){}},window:{addEventListener(){}},
   navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}},
   Audio,AudioContext:AC,AudioWorkletNode:Node,VoiceActivityDetector:VAD,Blob,FormData,URL:{createObjectURL:()=> 'blob:test',revokeObjectURL(){}},
   setTimeout:(f,ms)=>{timers.set(++next,{f,ms});return next;},clearTimeout:id=>timers.delete(id),
@@ -47,4 +47,15 @@ test('hanging up during a pending request never plays the returned reply or rest
 test('silence ends the simulated call without an upload or a save',async()=>{
  const h=harness();await h.start();[...h.timers.values()].find(t=>t.ms===60000).f();await settle();
  assert.equal(h.stopped(),1);assert.equal(h.requests.some(r=>r.path.endsWith('/audio')),false);
+});
+test('another visit is opt-in and cancellation always ends the call',async()=>{
+ const h=harness();h.get('continue-visits').checked=true;await h.start();
+ h.result({state:'confirmed',text:'Saved',transcript:'Yes'});
+ h.feed(.5,.1);h.feed(1.4,0);await settle();
+ assert.equal(h.stopped(),0);
+ h.audios[0].end();await settle();await h.resume();
+ assert.equal(h.get('call-state').textContent,'Listening…');
+ h.result({state:'cancelled',text:'Discarded',transcript:'Cancel'});
+ h.feed(.5,.1);h.feed(1.4,0);await settle();h.audios[1].end();await settle();
+ assert.equal(h.stopped(),1);assert.equal(h.get('continue-visits').checked,false);
 });
