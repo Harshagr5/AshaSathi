@@ -58,6 +58,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS localized_text (
                   source TEXT NOT NULL, language TEXT NOT NULL, text TEXT NOT NULL,
                   PRIMARY KEY(source,language));
+                CREATE TABLE IF NOT EXISTS session_focus (
+                  session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                  patient_id TEXT, history_query TEXT);
                 CREATE INDEX IF NOT EXISTS conversation_by_session
                   ON conversation_messages(session_id,id);
                 CREATE INDEX IF NOT EXISTS patients_by_worker ON patients(worker_id);
@@ -67,6 +70,12 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_draft
                   ON drafts(session_id) WHERE state='pending';
             """)
+            db.execute("BEGIN IMMEDIATE")
+            draft_columns = {row["name"] for row in db.execute("PRAGMA table_info(drafts)")}
+            if "stage" not in draft_columns:
+                db.execute("ALTER TABLE drafts ADD COLUMN stage TEXT NOT NULL DEFAULT 'awaiting_confirmation'")
+            if "asked_field" not in draft_columns:
+                db.execute("ALTER TABLE drafts ADD COLUMN asked_field TEXT")
             if "work_type" not in {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}:
                 db.execute("ALTER TABLE tasks ADD COLUMN work_type TEXT NOT NULL DEFAULT 'other'")
                 db.execute("""UPDATE tasks SET work_type=COALESCE((SELECT CASE category
@@ -153,3 +162,40 @@ class Store:
             v["payload"] = json.loads(v["payload"])
         return {"today": str(today()), "patients": patients, "visits": visits,
                 "tasks": self.rows("SELECT * FROM tasks WHERE worker_id=?", (worker_id,))}
+
+    def focus(self, sid):
+        rows = self.rows("SELECT patient_id,history_query FROM session_focus WHERE session_id=?", (sid,))
+        if not rows:
+            return {"patient_id": None, "history_query": None}
+        return {"patient_id": rows[0]["patient_id"],
+                "history_query": json.loads(rows[0]["history_query"]) if rows[0]["history_query"] else None}
+
+    def set_focus(self, sid, patient_id, history_query=None):
+        with self.connect() as db:
+            db.execute("""INSERT INTO session_focus(session_id,patient_id,history_query) VALUES(?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET patient_id=excluded.patient_id,history_query=excluded.history_query""",
+                (sid, patient_id, encode(history_query) if history_query else None))
+
+    def patient_history(self, worker_id, patient_id, query):
+        conditions = ["worker_id=?", "patient_id=?"]
+        args = [worker_id, patient_id]
+        for field, operator in (("start_date", ">="), ("end_date", "<="), ("before_date", "<")):
+            if query.get(field):
+                conditions.append(f"json_extract(payload,'$.visit_date') {operator} ?")
+                args.append(str(query[field]))
+        if query.get("recorded_only") and query.get("field") != "all":
+            fields = {"blood_pressure": ("bp_systolic", "bp_diastolic"), "weight_kg": ("weight_kg",),
+                      "gestational_weeks": ("gestational_weeks",), "hemoglobin_g_dl": ("hemoglobin_g_dl",)}[query["field"]]
+            conditions.extend(f"json_extract(payload,'$.{field}') IS NOT NULL" for field in fields)
+        where = " AND ".join(conditions)
+        limit = 1 if query["mode"] == "latest" else 2 if query["mode"] == "compare" else query["limit"]
+        offset = query.get("offset", 0)
+        with self.connect() as db:
+            total = db.execute(f"SELECT COUNT(*) FROM visits WHERE {where}", args).fetchone()[0]
+            rows = db.execute(f"""SELECT * FROM visits WHERE {where}
+                ORDER BY json_extract(payload,'$.visit_date') DESC,created DESC,id DESC LIMIT ? OFFSET ?""",
+                [*args, limit, offset]).fetchall()
+        visits = [dict(row) for row in rows]
+        for visit in visits:
+            visit["payload"] = json.loads(visit["payload"])
+        return visits, total, offset + len(visits) < total

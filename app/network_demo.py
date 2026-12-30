@@ -1,4 +1,4 @@
-"""Seed a reproducible synthetic worker, patient and visit network."""
+"""Append a reproducible fictional four-village network. No live-user claims."""
 from datetime import date, timedelta
 import time
 
@@ -69,7 +69,7 @@ def seed_network_demo(store, total_workers=180):
             last = SURNAMES[((serial - 3) // len(FEMALE)) % len(SURNAMES)][0]
             existing = db.execute('SELECT village FROM workers WHERE id=?', (worker_id,)).fetchone()
             village = VILLAGES[(serial - 1) % 4]
-            # Preserve the showcase village assignment when reapplying the base seed.
+            # Preserve Hema's Ramgarh assignment across repeated seeds.
             if worker_id == 'asha-178' and existing and existing['village'] == 'Demo Ramgarh':
                 village = existing['village']
             if existing and existing['village'] != village:

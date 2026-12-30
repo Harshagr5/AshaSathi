@@ -74,7 +74,12 @@
     const allowed=new Set(state.workers.filter(w=>(!village||w.village===village)&&(!worker||w.id===worker)).map(w=>w.id));
     return Object.fromEntries(['patients','tasks','flags','visits'].map(k=>[k,o[k].filter(row=>allowed.has(row.worker_id))]));
   }
-  async function loadOverview() {
+  let overviewVersion=0;
+  function canPoll(){
+    return state.anm && state.page==='overview' && !document.hidden &&
+      !document.querySelector('dialog[open], #signals details[open]');
+  }
+  async function loadOverview(background=false) {
     if(workerPortal) {
       if(!state.worker)return;
       const records=await request(`/sessions/${state.worker.session_id}/records`,{session:state.worker});
@@ -93,10 +98,109 @@
       renderDashboard();renderPeople();return;
     }
     if(!state.anm) return;
-    state.overview=await request(`/anm/${state.anm.session_id}/overview`,{session:state.anm});
+    const session=state.anm, version=++overviewVersion;
+    const next=await request(`/anm/${session.session_id}/overview`,{session});
+    if(version!==overviewVersion || session!==state.anm || (background && !canPoll()))return;
+    if(background && JSON.stringify(next.flags)===JSON.stringify(state.overview?.flags)
+        && JSON.stringify(next.tasks)===JSON.stringify(state.overview?.tasks)) return;
+    state.overview=next;
     state.overview.visits=state.overview.visits.map(v=>({...v,payload:typeof v.payload==='string'?JSON.parse(v.payload):v.payload}));
     renderDashboard();renderPeople();
   }
+  if(!workerPortal) window.setInterval?.(async()=>{
+    if(!canPoll() || !state.overview)return;
+    try {await loadOverview(true);}
+    catch {notice('global-error','Could not update the review queue. Refresh to retry.',true);}
+  },30000);
+  let queueFilter = 'open';
+  let trendType = null;
+  function renderWarnings(data, today) {
+    const day = value => Date.parse(value) / 86400000;
+    const age = value => day(today) - day(value);
+    const overdue = new Map();
+    for (const task of data.tasks) {
+      if (task.status === 'pending' && task.due_date < today) {
+        overdue.set(task.patient_id, Math.max(overdue.get(task.patient_id)||0, age(task.due_date)));
+      }
+    }
+    const groups = new Map();
+    const open = new Map();
+
+    for (const f of data.flags) {
+      const days = age(f.visit_date);
+      if (days >= 0 && days < 14) {
+        const key = JSON.stringify([f.village, f.visit_type]);
+        if (!groups.has(key)) groups.set(key, {village:f.village, type:f.visit_type, now:new Set(), prior:new Set()});
+        const group = groups.get(key);
+        (days < 7 ? group.now : group.prior).add(f.patient_id);
+      }
+      if (f.status === 'reviewed') continue;
+      if (!open.has(f.patient_id)) open.set(f.patient_id, []);
+      open.get(f.patient_id).push(f);
+    }
+    const queue = Array.from(open, ([id, reports])=>{
+      const count = new Set(reports.map(f=>f.visit_id)).size;
+      const days = Math.max(...reports.map(f=>age(f.visit_date)));
+      const late = overdue.get(id)||0;
+      const reasons = [];
+      if(count>1) reasons.push(count+' open visits');
+      if(late) reasons.push('Visit overdue by '+late+'d');
+      if(days>=2) reasons.push('Oldest open visit '+days+'d ago');
+      return {reports,days,reasons};
+    }).sort((a,b)=>b.reasons.length-a.reasons.length||b.days-a.days);
+    const trends = [...groups.values()].sort((a,b)=>
+      (b.now.size-b.prior.size)-(a.now.size-a.prior.size)||b.now.size-a.now.size);
+    const rising = trends.filter(g=>g.now.size>g.prior.size);
+    const counts = {};
+    for(const key of ['pending','follow_up','reviewed']) counts[key]=data.flags.filter(f=>f.status===key).length;
+    const first = data.flags.filter(f=>f.priority_reason && f.status!=='reviewed');
+    const filters = [['open','Open',queue.length],['priority','Review first',first.length],['pending','Pending',counts.pending],
+      ['follow_up','Follow-up',counts.follow_up],['reviewed','Reviewed',counts.reviewed]];
+    const visible = trendType ? data.flags.filter(f=>f.visit_type===trendType && age(f.visit_date)>=0 && age(f.visit_date)<14)
+      : queueFilter==='priority' ? first
+      : queueFilter==='open' ? queue.flatMap(item=>item.reports)
+      : queueFilter==='reviewed' ? data.flags.filter(f=>f.status==='reviewed')
+      : queue.flatMap(item=>item.reports.filter(f=>f.status===queueFilter));
+    // Stable sort preserves the workload order for all other reports.
+    const urgentTime = f=>f.priority_reason && f.status!=='reviewed' ? f.reported_at || 1 : 0;
+    visible.sort((a,b)=>urgentTime(b)-urgentTime(a));
+    const trendRow = g=>{
+      const diff=g.now.size-g.prior.size;
+      return `<button class="trend-line" data-area="${esc(g.village)}" data-care="${esc(g.type)}">
+        <span><b>${esc(clean(g.village))}</b> · ${esc(workLabel(g.type))}</span>
+        <span>${g.prior.size} → ${g.now.size}</span><strong>${diff>0?'+':''}${diff}</strong></button>`;
+    };
+    const panel=$('signals');
+    panel.hidden=false;
+    panel.innerHTML=`<div class="signal-layout"><section><div class="eyebrow">ANM REVIEW · ${esc(dateLabel(today))}</div>
+      <h2>${queue.length} people need review</h2>
+      <p>Serious concerns appear first, newest report first. Other reports move up for repeated visits, overdue tasks or visits open for 2+ days.</p>
+      <div class="queue-switch">${filters.map(([key,label,n])=>`<button aria-pressed="${!trendType && queueFilter===key}" data-queue="${key}">${label} · ${n}</button>`).join('')}</div>
+      </section><section><div class="eyebrow">VILLAGE TRENDS</div><h2>${rising.length} care groups with rising counts</h2>
+      <p>People with reported concerns, including reviewed visits. Previous 7 days → last 7 days including today.</p>
+      ${trends.slice(0,3).map(trendRow).join('')||'No reports in the last 14 days.'}
+      ${trends.length>3?`<details><summary>See all ${trends.length} village and care groups</summary>${trends.slice(3).map(trendRow).join('')}</details>`:''}
+      </section></div>`;
+    $('reports-title').textContent=trendType ? workLabel(trendType)+' · 14 days' : queueFilter==='open'?'Priority queue':filters.find(x=>x[0]===queueFilter)[1]+' reports';
+    $('review-label').textContent='Reports';
+    $('flag-count').textContent=visible.length;
+    const byPerson=new Map(queue.map(item=>[item.reports[0].patient_id,item]));
+    $('concerns').innerHTML=visible.length?`<div class="flag-list">${visible.map(f=>{
+      const item=byPerson.get(f.patient_id);
+      const reasons=f.status==='reviewed'?[]:item.reasons;
+      return `<article class="flag-card${urgentTime(f)?' review-first':''}">
+      ${urgentTime(f)?`<div class="urgent-label">Review first · ${esc(f.priority_reason)}</div>`:''}
+      <div class="flag-card-head"><strong>${esc(f.name)} · House ${esc(f.household)}</strong>
+      <span class="flag-chip">${({pending:'Pending',follow_up:'Follow-up',reviewed:'Reviewed'})[f.status]}</span></div>
+      <div class="flag-meta">${esc(clean(f.village))} · ${esc(clean(workerById(f.worker_id).name))} · ${esc(dateLabel(f.visit_date))}</div>
+      ${reasons.length?`<div class="priority-note">${esc(reasons.join(' · '))}</div>`:''}
+      <p>${esc(f.reason)}</p><blockquote>“${esc(f.evidence_quote)}”</blockquote>
+      ${f.review_note?`<p>ANM note: ${esc(f.review_note)}</p>`:''}
+      <div class="queue-switch"><button data-review="${esc(f.id)}">${f.status==='pending'?'Review report':'Update review'}</button>
+      <button data-patient="${esc(f.patient_id)}">Visit history</button></div></article>`;
+    }).join('')}</div>`:'<p class="flag-card">No matching reports in this area.</p>';
+  }
+
   function renderDashboard() {
     const data=scopedData(), today=state.health.today;
     const pending=data.tasks.filter(t=>t.status==='pending');
@@ -112,7 +216,8 @@
       $('network-summary').innerHTML=`<div class="panel-header"><div><div class="eyebrow">CARE ACROSS COMMUNITIES</div><h2>Village coverage</h2></div><span class="outline-pill">${selectedWorkers.length} ASHA workers</span></div><div class="table-wrap"><table><thead><tr><th>VILLAGE</th><th>ASHA WORKERS</th><th>PEOPLE</th><th>PREGNANCY CARE</th><th>NEWBORNS & INFANTS</th></tr></thead><tbody>${communities.map(v=>{const assigned=new Set(selectedWorkers.filter(w=>w.village===v).map(w=>w.id));const people=data.patients.filter(p=>assigned.has(p.worker_id));return `<tr><td><strong>${esc(clean(v))}</strong></td><td>${assigned.size}</td><td>${people.length.toLocaleString('en-IN')}</td><td>${people.filter(p=>p.category==='pregnancy').length}</td><td>${people.some(p=>p.life_stage)?people.filter(p=>['newborn','infant'].includes(p.life_stage)).length:'—'}</td></tr>`;}).join('')}</tbody></table></div>`;
     }
     $('flag-count').textContent=flags.length;
-    if(!data.flags.length) $('concerns').innerHTML=`<div class="empty-reviews"><div class="empty-illustration">${icon('shield')}</div><h3>A clearer view of who needs help.</h3><p>No reports are awaiting review. Confirm a concern report in the voice workspace to see it here.</p><button class="text-button" data-action="voice">Try a concern report ${icon('arrow')}</button></div>`;
+    if(!workerPortal) renderWarnings(data,today);
+    else if(!data.flags.length) $('concerns').innerHTML=`<div class="empty-reviews"><div class="empty-illustration">${icon('shield')}</div><h3>A clearer view of who needs help.</h3><p>No reports are awaiting review. Confirm a concern report in the voice workspace to see it here.</p><button class="text-button" data-action="voice">Try a concern report ${icon('arrow')}</button></div>`;
     else $('concerns').innerHTML=`<div class="flag-list">${data.flags.map(f=>`<article class="flag-card"><div class="flag-card-head"><strong>${esc(f.name)}</strong><span class="flag-chip ${f.status==='reviewed'?'reviewed':''}">${f.status==='pending'?(workerPortal?'Awaiting ANM':'Needs review'):f.status==='follow_up'?'Follow-up needed':'Reviewed'}</span></div><div class="flag-meta">${esc(clean(f.village))} · House ${esc(f.household)}${workerPortal?'':' · '+esc(clean(workerById(f.worker_id).name))}</div><p>${esc(f.reason)}</p><blockquote>“${esc(f.evidence_quote)}”</blockquote>${f.review_note?`<p>ANM note: ${esc(f.review_note.replace(/^Synthetic demo:\s*/i,''))}</p>`:''}${workerPortal?'':`<button class="text-button" data-review="${esc(f.id)}">${f.status==='pending'?'Review report':'Update review'} ${icon('arrow')}</button>`}</article>`).join('')}</div>`;
     const recent=data.visits.slice(0,4);
     $('activity').innerHTML=recent.length?`<div class="activity-list">${recent.map(v=>{const p=patientById(v.patient_id),w=workerById(v.worker_id);return `<div class="activity-row"><span class="activity-avatar">${esc(initials(w.name))}</span><div class="activity-copy"><strong>${esc(clean(w.name))} recorded a visit</strong><p>${esc(p.name)} · ${esc(clean(w.village))}</p><small>${esc(workLabel(v.payload.visit_type))} · Confirmed</small></div><span class="activity-time">${esc(dateLabel(v.payload.visit_date))}</span></div>`;}).join('')}</div>`:'<div class="activity-placeholder">Confirmed visits will appear here.</div>';
@@ -167,7 +272,7 @@
     const label=document.createElement('div');label.className='chat-label';label.textContent=role==='user'?clean(workerById(state.worker?.worker_id).name)||'You':'AshaSathi';
     const bubble=document.createElement('div');bubble.className='chat-bubble';bubble.textContent=text;
     message.append(label,bubble);
-    if(status){const badge=document.createElement('span');badge.className='message-status';badge.textContent=status==='confirmed'?'Confirmed & saved':status==='cancelled'?'Cancelled · no visit saved':status==='awaiting_confirmation'?'Please check and confirm':'Reply';message.append(badge);}
+    if(status){const badge=document.createElement('span');badge.className='message-status';badge.textContent=status==='confirmed'?'Confirmed & saved':status==='cancelled'?'Cancelled · no visit saved':status==='awaiting_confirmation'?'Please check and confirm':status==='collecting'?'Collecting visit details':'Reply';message.append(badge);}
     box.append(message);box.scrollTop=box.scrollHeight;
   }
   function setVoiceState(type,label) {$('voice-orb').className='orb '+type;$('voice-state').textContent=label;}
@@ -183,7 +288,7 @@
     $('connect-voice').disabled=state.busy;
     $('voice-worker').disabled=locked||!!state.draft;
     $('voice-language').disabled=locked||!!state.draft;
-    $('confirm-draft').disabled=locked;
+    $('confirm-draft').disabled=locked||state.draft?.state==='collecting';
     $('cancel-draft').disabled=locked;
     $('worker-signout').disabled=state.busy;
     document.querySelectorAll('[data-sample]').forEach(el=>{el.disabled=locked;el.hidden=el.dataset.sample!=='schedule'&&(workerPortal||$('voice-worker').value!=='asha-01');});
@@ -215,24 +320,37 @@
     }catch(error){if(sequence===state.speechSequence)notice('voice-notice','Your text reply is ready. Audio could not be played: '+error.message,true);return false;}
   }
   function renderDraft(result) {
-    if(result?.state==='awaiting_confirmation')state.draft=result;
+    if(['awaiting_confirmation','collecting'].includes(result?.state))state.draft=result;
     else if(['confirmed','cancelled'].includes(result?.state))state.draft=null;
     $('draft-panel').hidden=!state.draft;
     if(!state.draft){controls();return;}
+    const collecting = state.draft.state === 'collecting';
+    $('draft-status').textContent = collecting ? 'In progress · unsaved' : 'Awaiting confirmation';
     const p=state.draft.proposed, visit=p.visit;
+    const nextField = {
+      observations: 'Visit observations', blood_pressure: 'Blood pressure', repeat_bp: 'Repeat both BP numbers',
+      bp_systolic: 'Upper BP number', bp_diastolic: 'Lower BP number', weight_kg: 'Weight in kg'
+    }[state.draft.asked_field];
+    const progress = collecting && nextField
+      ? `<div class="draft-next" role="status"><small>Next detail</small><strong>${nextField}</strong></div>` : '';
     if(visit){
       const person=state.overview?.patients.find(item=>item.id===p.patient_id);
       const previous=(state.overview?.visits||[]).filter(v=>v.patient_id===p.patient_id&&v.payload.visit_date<visit.visit_date&&(v.payload.bp_systolic!=null||v.payload.bp_diastolic!=null||v.payload.weight_kg!=null)).sort((a,b)=>b.payload.visit_date.localeCompare(a.payload.visit_date)||b.created-a.created)[0];
       const prior=previous?`<section class="previous-measurements"><small>PREVIOUS RECORDED DAY · ${esc(dateLabel(previous.payload.visit_date,{day:'numeric',month:'long',year:'numeric'}))}</small><div><span>BP <b>${esc(previous.payload.bp_systolic??'—')}/${esc(previous.payload.bp_diastolic??'—')}</b></span><span>Weight <b>${previous.payload.weight_kg!=null?esc(previous.payload.weight_kg)+' kg':'Not reported'}</b></span></div></section>`:'';
-      $('draft-content').innerHTML=`<div class="draft-content"><div class="draft-person">${p.new_patient?'New patient · ':''}${esc(p.new_patient?.name || person?.name || (p.patient_id==='p-01'?'Reena Devi':p.patient_id==='p-04'?'Asha Parmar':'Visit record'))}${p.new_patient?' · House '+esc(p.new_patient.household):''}</div>${prior}<div class="record-section">THIS VISIT · CHECK BEFORE SAVING</div><div class="draft-fields"><div><small>Visit date</small><b>${esc(dateLabel(visit.visit_date))}</b></div><div><small>Blood pressure</small><b>${visit.bp_systolic!=null||visit.bp_diastolic!=null?`${esc(visit.bp_systolic??'—')}/${esc(visit.bp_diastolic??'—')}`:'Not reported'}</b></div><div><small>Weight</small><b>${visit.weight_kg!=null?esc(visit.weight_kg)+' kg':'Not reported'}</b></div><div><small>Next visit</small><b>${visit.next_visit_date?esc(dateLabel(visit.next_visit_date)):'Not scheduled'}</b></div></div><p class="draft-observation">${esc(visit.observations)}</p>${visit.flags.map(f=>`<div class="notice">For ANM review: ${esc(f.reason)}</div>`).join('')}</div>`;
+      $('draft-content').innerHTML=`<div class="draft-content"><div class="draft-person">${p.new_patient?'New patient · ':''}${esc(p.new_patient?.name || person?.name || (p.patient_id==='p-01'?'Reena Devi':p.patient_id==='p-04'?'Asha Parmar':'Visit record'))}${p.new_patient?' · House '+esc(p.new_patient.household):''}</div>${progress}${prior}<div class="record-section">${collecting ? 'THIS VISIT SO FAR' : 'THIS VISIT · CHECK BEFORE SAVING'}</div><div class="draft-fields"><div><small>Visit date</small><b>${esc(dateLabel(visit.visit_date))}</b></div><div><small>Blood pressure</small><b>${visit.bp_systolic!=null||visit.bp_diastolic!=null?`${esc(visit.bp_systolic??'—')}/${esc(visit.bp_diastolic??'—')}`:'Not reported'}</b></div><div><small>Weight</small><b>${visit.weight_kg!=null?esc(visit.weight_kg)+' kg':'Not reported'}</b></div>${visit.gestational_weeks!=null?`<div><small>Pregnancy weeks</small><b>${esc(visit.gestational_weeks)}</b></div>`:""}${visit.hemoglobin_g_dl!=null?`<div><small>Hemoglobin</small><b>${esc(visit.hemoglobin_g_dl)} g/dL</b></div>`:""}<div><small>Next visit</small><b>${visit.next_visit_date?esc(dateLabel(visit.next_visit_date)):'Not scheduled'}</b></div></div><p class="draft-observation">${esc(visit.observations)}</p>${visit.flags.map(f=>`<div class="notice">For ANM review: ${esc(f.reason)}</div>`).join('')}</div>`;
     }else $('draft-content').innerHTML=`<div class="draft-content"><p class="draft-observation">${p.intent==='complete_task'?'Mark the selected follow-up complete.':'Move the selected follow-up to '+esc(dateLabel(p.target_date))+'.'}</p></div>`;
     controls();
   }
   async function acceptReply(result,{speakReply=true,waitForEnd=false,speechRun=null}={}) {
+    if(result.limited_mode)notice('voice-notice','Limited mode · Local commands only. Check the reply before continuing.');
     addMessage('assistant',result.text,result.state);renderDraft(result);
     if(result.state==='confirmed'&&(state.anm||workerPortal)){try{await loadOverview();}catch{notice('voice-notice','Your visit was saved. Refresh the dashboard to reload the records.');}}
     setVoiceState('','Reply ready');$('voice-title').innerHTML=result.state==='awaiting_confirmation'?'A moment to check.<br>Then we remember.':'One less thing<br>to keep in your head.';
     $('voice-caption').textContent=result.state==='awaiting_confirmation'?'Check the record, then confirm or tell us what to change.':'Ask another question, or report your next visit.';
+    if(result.state==='collecting'){
+      $('voice-title').textContent='A few details to complete.';
+      $('voice-caption').textContent=result.text;
+    }
     if(speakReply&&(speechRun===null||(state.handsFree&&speechRun===state.conversationRun)))return speak(result.text,waitForEnd);
   }
   async function submitText(text) {
@@ -383,10 +501,10 @@
       for(const message of conversation)addMessage(message.role,message.text,message.role==='assistant'?message.state:'');
       if(draft) {
         if(!conversation.length)addMessage('user',draft.transcript);
-        renderDraft({state:'awaiting_confirmation',draft_id:draft.id,revision:draft.revision,proposed:draft.payload});
+        renderDraft({state:draft.stage||'awaiting_confirmation',draft_id:draft.id,revision:draft.revision,proposed:draft.payload,asked_field:draft.asked_field});
         const text={'hi-IN':'यह रिपोर्ट अभी सेव नहीं हुई है। विवरण जाँचें। सही हो तो “सही है” कहें, या सुधार बताएं।','en-IN':'This report has not been saved. Check the details, then confirm or tell me a correction.','gu-IN':'આ અહેવાલ હજી સાચવાયો નથી. વિગતો તપાસો, પછી પુષ્ટિ કરો અથવા સુધારો જણાવો.'}[saved.language];
-        addMessage('assistant',text,'awaiting_confirmation');setVoiceState('','Unfinished report · not saved');
-        $('voice-caption').textContent='Your draft has been restored. Start hands-free to confirm it by voice, or use Confirm & save.';
+        addMessage('assistant',draft.prompt||text,draft.stage||'awaiting_confirmation');setVoiceState('','Unfinished report · not saved');
+        $('voice-caption').textContent=draft.prompt||'Your draft has been restored. Start hands-free to confirm it by voice, or use Confirm & save.';
       } else {setVoiceState('','Session restored · microphone off');$('voice-caption').textContent='Start hands-free to continue your conversation.';}
     } catch(error) {
       if(error.status===401||error.status===403)storage.remove('asha-worker');
@@ -432,7 +550,19 @@
     const review=event.target.closest('[data-review]');if(review){const f=state.overview.flags.find(f=>f.id===review.dataset.review);state.reviewId=f.id;$('review-person').textContent=f.name+' · '+clean(f.village);$('review-note').value=f.review_note||'';$('review-status').value=f.status==='reviewed'?'reviewed':'follow_up';$('review-form').querySelector('.notice')?.remove();$('review-dialog').showModal();}
   });
   document.querySelectorAll('[data-period]').forEach(button=>button.addEventListener('click',()=>{state.period=button.dataset.period;document.querySelectorAll('[data-period]').forEach(el=>el.classList.toggle('active',el===button));renderDashboard();}));
-  function refreshScope(){state.peoplePage=1;renderDashboard();renderPeople();}
+  function refreshScope(){trendType=null;state.peoplePage=1;renderDashboard();renderPeople();}
+  if(!workerPortal) $('signals').addEventListener('click',event=>{
+    const filter=event.target.closest('[data-queue]');
+    const area=event.target.closest('[data-area]');
+    if(filter) {trendType=null;queueFilter=filter.dataset.queue;}
+    else if(area){
+      $('village-filter').value=area.dataset.area;
+      $('village-filter').dispatchEvent(new Event('change'));
+      trendType=area.dataset.care;
+    }else return;
+    renderDashboard();
+    $('reports-title').scrollIntoView({block:'center'});
+  });
   $('village-filter').addEventListener('change',()=>{const village=$('village-filter').value;const options=state.workers.filter(w=>!village||w.village===village);$('worker-filter').innerHTML='<option value="">All ASHA workers</option>'+options.map(w=>`<option value="${esc(w.id)}">${esc(clean(w.name))}</option>`).join('');refreshScope();});
   $('worker-filter').addEventListener('change',refreshScope);
   $('people-search').addEventListener('input',()=>{state.peoplePage=1;renderPeople();});

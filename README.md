@@ -17,97 +17,61 @@ while reported concerns become visible to ANM supervisors for review.
 [Research and sources](docs/submission-research.md) ·
 [Technical guide](docs/technical-guide.md)
 
-## What the prototype does
+## Try a visit
 
-- Separate ASHA and ANM workspaces with worker-scoped community records.
-- Voice or text reporting, corrections, explicit confirmation and duplicate-save protection.
-- Today's visits, upcoming follow-ups and past visit histories.
-- Previous and current BP/weight comparison; measurements read back twice before confirmation.
-- Evidence-backed concern flags, ANM review notes and follow-up status.
-- Hindi, Gujarati and English sessions; the film demonstrates a Hindi inquiry and Gujarati visit addition.
-- A clearly labelled ordinary-phone **call simulation** through the same speech and records service.
+Hema asks who she should visit today. She reports Reena’s blood pressure and weight, listens to both measurements twice and confirms the draft. A correction revises the draft before it is saved. In Madhuri’s case, the confirmed infant concern appears above older routine reports in the ANM queue.
 
-The filmed dataset contains **180 fictional ASHA accounts across 5 villages**, including
-**Hema in Ramgarh**, **Rekha in Sonapur** and **Madhuri in Ambapara**. Their records
-include a month of visit history and upcoming visits for pregnancy, infant/child
-care, nutrition, immunization support, TB follow-up and other community care.
-All patient records and character voices are synthetic.
+- **ASHA workspace** — Ask about assigned households, dates, past measurements and follow-ups in Hindi, Gujarati or English. Continue a dated history query with “And her weight?” or start a guided visit.
+- **ANM workspace** — Review the worker’s supporting words, open the patient history, add a note or mark a follow-up. Open serious concerns appear first. Other reports move up for repeated visits, overdue tasks and waiting time.
+- **Village trends** — Compare distinct people with reported concerns by village and care group over two adjacent seven-day windows. Counts include reviewed reports and do not establish disease incidence.
 
-## Technology
+The optional network seed creates 180 fictional worker accounts. The showcase adds a month of history and future visits for Hema in Ramgarh, Rekha in Sonapur and Madhuri in Ambapara.
 
-| Component | Implementation |
-|---|---|
-| Speech recognition | Gnani Prisma v3.0 |
-| Structured understanding | Local Qwen2.5-32B-Instruct-AWQ through a private API |
-| Spoken replies and film voices | Gnani Timbre v3.0 |
-| Backend and storage | FastAPI, Pydantic, SQLite |
-| Interface | Browser HTML/CSS/JavaScript, AudioWorklet and voice activity detection |
+## Local setup
 
-Gnani's speech APIs support **10 languages**. The current application implements
-Hindi, Gujarati and English end to end. Broader language rollout is future work.
-
-A report becomes a draft; the application reads it back and saves only after
-confirmation. The LLM produces a validated intent rather than executing SQL.
-Concern flags preserve the worker's reported evidence for human review.
-
-## Run locally
-
-Requires Python 3.11+; real speech requires your own Gnani API key. Free-form
-understanding requires the configured private Qwen API. No keys, model weights,
-working database or session tokens are included in this repository.
+Use Python 3.11 or later. From a fresh checkout, run
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
 cp .env.example .env
-```
-
-Edit `.env` locally. For real model inference, set `ASHA_LLM_MODE=openai` and the
-private Qwen URL/model/key; this option uses an OpenAI-compatible protocol and does
-not send requests to an OpenAI-hosted model. The default `fixture` mode handles
-only exact scripted examples and is not real model inference.
-
-Run each command separately:
-
-```bash
 python -m scripts.seed_network_demo
 python -m scripts.seed_showcase
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8080 --reload --reload-dir app
 ```
 
-Open:
+| Local page | What to try |
+| --- | --- |
+| [ASHA](http://127.0.0.1:8080/asha) | Worker PIN `1234`. Use the sample prompts in fixture mode. |
+| [ANM](http://127.0.0.1:8080/anm) | Supervisor PIN `5678`. Filter by worker or village and open **Review first**. |
+| [Call simulator](http://127.0.0.1:8080/phone) | Browser microphone, prerecorded turn or WAV upload. No carrier is connected. |
+| [Interactive walkthrough](http://127.0.0.1:8080/demo) | Three isolated cases. Confirm or discard a sample, then simulate review. |
 
-- ASHA workspace: <http://127.0.0.1:8080/asha>
-- ANM workspace: <http://127.0.0.1:8080/anm>
-- Call simulation: <http://127.0.0.1:8080/phone>
+The walkthrough runs entirely in the browser. The recordings are optional and excluded from Git. To generate them locally with a configured Gnani key, run `python -m scripts.generate_demo_audio`. This consumes speech credits. To refresh seeded dates later, run `python -m scripts.refresh_demo_dates` after seeding both datasets. The script first backs up the database.
 
-Local fictional demo PINs: ASHA `1234`, ANM `5678`. Shared demo PINs are not a
-production authentication design. Keep the server local and use synthetic data.
-Generated demo audio remains local. To create the optional fictional prerecorded
-examples using your Gnani key, run `python -m scripts.generate_demo_audio`.
-Real speech recognition and replies require the configured services.
+## Voice and records
+
+The default `fixture` mode supports exact sample phrases from [the examples endpoint](http://127.0.0.1:8080/examples). To use live voice, set `ASHA_LLM_MODE=evon` and supply `ASHA_GNANI_API_KEY` in the local `.env`, then restart the server. The same key is used for Prisma v3.0 speech recognition, Evon 3.5 interpretation and Timbre speech synthesis. The example configuration selects Timbre v3.0.
+
+The original film used local Qwen2.5-32B-Instruct-AWQ. An OpenAI-compatible server can still be selected with `ASHA_LLM_MODE=openai` and the corresponding model and endpoint settings. The film and pitch document the original build.
+
+FastAPI validates structured plans and queries worker-scoped SQLite records. Only confirmation saves a visit and creates review entries. If interpretation fails, limited local commands cover common schedule questions, expected numeric BP and weight answers and straightforward confirmations or cancellations. Unsupported updates leave the draft unchanged. Speech recognition and synthesis still require connectivity.
 
 ## Verification
 
-The revised build passed **169 backend and 24 frontend checks**. Real Gnani speech
-and local Qwen were used to verify Hindi/Gujarati report, inquiry, confirmation
-and review flows. These small checks do not establish field accuracy or clinical outcomes.
-
 ```bash
 python -m pytest -q
-node --test tests/test_hands_free.cjs tests/test_voice_activity.cjs tests/test_phone.cjs
+node --test tests/*.cjs
 ```
 
-See [testing and evaluation](docs/testing.md) for coverage and evaluation scope.
+Optional live checks use fictional inputs and API credits.
 
-## Prototype scope
+```bash
+python -m scripts.check_gnani_stack
+python -m scripts.check_evon --all --paraphrase --controls
+```
 
-The phone view is a **browser call simulation**; no real phone number or carrier
-is connected. With a carrier bridge and voice coverage, an ordinary handset would
-not need a smartphone or mobile internet. Server-side connectivity remains necessary.
+## Scope
 
-Nationwide government integration, real telephone connectivity, validated regional
-disease-signal analytics and field evaluation remain future work. The application
-does not diagnose, prescribe or automate clinical decisions. The source intentionally
-omits real patient data, personal recordings and private runtime information.
+Use fictional data only. Shared demo PINs are for local testing. Keep the API key, database and generated recordings private. Live voice sends speech and relevant text to the configured providers. The priority cues support human review and have not been clinically validated. There is no government integration, diagnosis, prescription or automatic dispatch.

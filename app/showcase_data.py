@@ -1,6 +1,7 @@
-"""Seed fictional demonstration records relative to an India calendar date.
+"""Idempotent sample visits, anchored to an explicit India calendar date.
 
-Stable IDs preserve existing records across repeated seed runs.
+Only three existing fictional worker display names change. Other records are
+preserved. Added observations are illustrative, not care-scheduling guidance.
 """
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo

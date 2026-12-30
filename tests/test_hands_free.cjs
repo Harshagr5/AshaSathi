@@ -191,3 +191,68 @@ test('measurement draft compares only the matched person with their latest recor
  assert.doesNotMatch(view,/190\/120|122\/82/);
  assert.equal(h.requests.some(r=>r.path.includes('/confirm')),false);
 });
+
+test('guided collection keeps listening and disables confirmation until the readback',async()=>{
+  const h=harness();await h.start();
+  const proposed={intent:'report',patient_id:'p-01',visit:{visit_date:'2026-10-20',observations:'',flags:[]}};
+  h.result({state:'collecting',text:'बीपी कितना था?',transcript:'रीना की विजिट शुरू करें',draft_id:'guided',revision:1,proposed});
+  h.feed(.5,.1);h.feed(1.4,0);await settle();
+  assert.equal(h.get('confirm-draft').disabled,true);
+  assert.equal(h.get('draft-panel').hidden,false);
+  assert.equal(h.get('voice-caption').textContent,'बीपी कितना था?');
+  h.audios[0].end();await settle();await h.resume();
+  assert.equal(h.get('hands-free-label').textContent,'End conversation');
+  h.result({state:'awaiting_confirmation',text:'Please confirm',transcript:'120/80',draft_id:'guided',revision:2,proposed});
+  h.feed(.5,.1);h.feed(1.4,0);await settle();
+  h.audios[1].end();await settle();
+  await h.click('hands-free');
+  assert.equal(h.get('confirm-draft').disabled,false);
+});
+
+test('refresh restores the collection question and keeps confirmation disabled',async()=>{
+  const h=harness({savedWorker:{worker_id:'asha-01',session_id:'previous',token:'fake',language:'hi-IN'},
+    savedDraft:{id:'guided',revision:2,stage:'collecting',asked_field:'weight_kg',prompt:'वजन कितना था?',
+      payload:{intent:'report',patient_id:'p-01',visit:{visit_date:'2026-10-20',observations:'No concerns',flags:[]}}}});
+  await settle();
+  assert.equal(h.get('confirm-draft').disabled,true);
+  assert.equal(h.get('voice-caption').textContent,'वजन कितना था?');
+  assert.equal(h.get('draft-status').textContent,'In progress · unsaved');
+  assert.match(h.get('draft-content').innerHTML, /Weight in kg/);
+  assert.equal(h.requests.some(r=>r.path.includes('/confirm')),false);
+});
+
+test('ANM ranks repeat reports and counts distinct people across weekly windows',async()=>{
+  const workers=[{id:'w',name:'Hema',village:'Ramgarh'}];
+  const patients=['A','B'].map(id=>({id,worker_id:'w',name:id,household:id,category:'pregnancy'}));
+  const report=(id,patient_id,visit_date,status='pending')=>({
+    id,visit_id:id,worker_id:'w',patient_id,visit_date,status,visit_type:'anc',
+    name:patient_id,village:'Ramgarh',household:patient_id,reason:'Concern',evidence_quote:'Reported'
+  });
+  const flags=[report('1','A','2026-10-20'),report('2','B','2026-10-20'),
+    report('3','B','2026-10-19','follow_up'),report('4','B','2026-10-13','reviewed')];
+  const h=harness({portal:'anm',savedAnm:{session_id:'anm-test',token:'fake'},networkWorkers:workers,
+    networkOverview:{patients,tasks:[],flags,visits:[]}});
+  await settle();
+  assert.match(h.get('signals').innerHTML,/1 → 2/);
+  const list=h.get('concerns').innerHTML;
+  assert.ok(list.indexOf('data-review="2"')<list.indexOf('data-review="1"'));
+  assert.match(list,/2 open visits/);
+  assert.doesNotMatch(list,/data-review="4"/);
+});
+
+test('a serious first report precedes repeat overdue visits and older serious reports',async()=>{
+  const workers=[{id:'w',name:'Hema',village:'Ramgarh'}];
+  const patients=['Old','New','Earlier'].map(id=>({id,worker_id:'w',name:id,household:id,category:'other'}));
+  const flags=['Old','Old','Earlier','New'].map((name,i)=>({
+    id:String(i),visit_id:String(i),worker_id:'w',patient_id:name,name,
+    household:name,village:'Ramgarh',visit_type:'other',visit_date:i===3?'2026-10-20':'2026-10-12',
+    status:'pending',reported_at:100+i,priority_reason:i>=2?'Worsening reported':null,
+    reason:'Concern',evidence_quote:'Reported'
+  }));
+  const tasks=[{patient_id:'Old',worker_id:'w',status:'pending',due_date:'2026-10-09',reason:'Visit'}];
+  const h=harness({portal:'anm',savedAnm:{session_id:'anm-test',token:'fake'},networkWorkers:workers,
+    networkOverview:{patients,tasks,flags,visits:[]}});
+  await settle();
+  assert.deepEqual([...h.get('concerns').innerHTML.matchAll(/data-review="(\d+)"/g)].map(m=>m[1]),['3','2','0','1']);
+  assert.match(h.get('signals').innerHTML,/Review first · 2/);
+});

@@ -9,15 +9,17 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings
 from app.db import Store
+from app.priority import priority_reason
 from app.models import ANMLogin, Confirm, Login, Review, Speech, TextTurn
-from app.providers import Fixture, Gnani, LANGUAGES, ProviderError, Qwen, SAMPLES
-from app.service import Service
+from app.providers import Evon, Fixture, Gnani, LANGUAGES, ProviderError, Qwen, SAMPLES
+from app.service import Service, collection_question, mask_mobile_numbers
 
 
 def create_app(settings=None, planner=None, gnani=None):
     settings = settings or Settings()
     store = Store(settings.database)
-    planner = planner or (Fixture() if settings.llm_mode == "fixture" else Qwen(settings))
+    planners = {"fixture": Fixture, "openai": Qwen, "evon": Evon}
+    planner = planner or (Fixture() if settings.llm_mode == "fixture" else planners[settings.llm_mode](settings))
     service = Service(store, planner, settings.llm_mode)
     gnani = gnani or Gnani(settings)
 
@@ -69,18 +71,26 @@ def create_app(settings=None, planner=None, gnani=None):
         html = html.replace('<div class="overview-grid">', schedule + '<div class="overview-grid">', 1)
         return HTMLResponse(html.replace('<title>AshaSathi · Care, within reach</title>', '<title>AshaSathi · My area</title>'), headers={"Cache-Control": "no-store"})
 
+    @app.get("/demo", include_in_schema=False)
+    def demo():
+        return FileResponse(frontend / "demo.html")
+
     @app.get("/phone", include_in_schema=False)
     def phone_index():
-        return FileResponse(frontend / "assets" / "phone.html", headers={"Cache-Control": "no-store"})
+        engine = {"evon": "Gnani Evon 3.5", "openai": "Configured language model", "fixture": "Scripted examples"}
+        html = (frontend / "assets" / "phone.html").read_text()
+        return HTMLResponse(html.replace("{{planner}}", engine[settings.llm_mode]), headers={"Cache-Control": "no-store"})
 
     @app.get("/health", tags=["Setup"])
     def health():
         from app.db import today
         return {"name": "AshaSathi", "synthetic_data": True, "docs": "/docs", "llm_mode": settings.llm_mode,
                 "speech_configured": bool(settings.gnani_api_key), "phone_bridge_connected": False, "today": str(today()),
+                "llm_model": settings.evon_model if settings.llm_mode == "evon" else settings.llm_model if settings.llm_mode == "openai" else None,
                 "stt_model": settings.stt_model, "tts_model": settings.tts_model,
                 "natural_confirmation_fallback": True,
                 "measurement_repeat_readback": True,
+                "guided_reports": True, "dated_patient_history": True,
                 "stt_language_mode": settings.stt_language_mode, "audio_turn_limit_seconds": 30}
 
     @app.get("/languages", tags=["Setup"])
@@ -120,17 +130,19 @@ def create_app(settings=None, planner=None, gnani=None):
         result = service.pending(session["id"])
         if result:
             result["payload"] = json.loads(result["payload"])
+            if result["stage"] == "collecting":
+                result["prompt"] = collection_question(result["asked_field"], session["language"])
         return result
 
     @app.get("/sessions/{sid}/patients/{patient_id}/visits", tags=["Worker"])
     async def worker_patient_visits(patient_id: str, session=Depends(worker)):
         import json
-        if not store.rows('SELECT id FROM patients WHERE id=? AND worker_id=?', (patient_id, session['worker_id'])):
-            raise HTTPException(404, 'Person not found in your area.')
+        if not store.rows("SELECT id FROM patients WHERE id=? AND worker_id=?", (patient_id, session["worker_id"])):
+            raise HTTPException(404, "Person not found in your area.")
         rows = store.rows("""SELECT * FROM visits WHERE patient_id=? AND worker_id=?
-            ORDER BY json_extract(payload,'$.visit_date') DESC,created DESC""", (patient_id, session['worker_id']))
+            ORDER BY json_extract(payload,'$.visit_date') DESC,created DESC""", (patient_id, session["worker_id"]))
         for row in rows:
-            row['payload'] = await service.localized_visit(json.loads(row['payload']), session['language'])
+            row["payload"] = await service.localized_visit(json.loads(row["payload"]), session["language"])
         return rows
 
     @app.get("/sessions/{sid}/conversation", tags=["Worker"])
@@ -145,31 +157,30 @@ def create_app(settings=None, planner=None, gnani=None):
 
     @app.post("/sessions/{sid}/audio", tags=["Gnani speech"])
     async def audio(file: UploadFile = File(...), session=Depends(worker)):
-        # First transport adapter: short PCM WAV turns, compatible with 8 kHz calls.
-        # Files are processed in memory and are never stored in the project.
-        data = await file.read(10 * 1024 * 1024 + 1)
+        data = await file.read(10*1024*1024+1)
         await file.close()
-        if len(data) > 10 * 1024 * 1024:
+        if len(data) > 10*1024*1024:
             raise HTTPException(413, "Maximum audio upload is 10 MiB.")
         try:
             with wave.open(io.BytesIO(data), "rb") as wav:
-                if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() not in (8000, 16000, 22050, 24000, 44100, 48000):
+                if wav.getnchannels()!=1 or wav.getsampwidth()!=2 or wav.getframerate() not in (8000,16000,22050,24000,44100,48000):
                     raise ValueError("format")
-                if not 0 < wav.getnframes() / wav.getframerate() <= 30:
+                if not 0 < wav.getnframes()/wav.getframerate() <= 30:
                     raise ValueError("duration")
-                if len(wav.readframes(wav.getnframes())) != wav.getnframes() * 2:
+                if len(wav.readframes(wav.getnframes())) != wav.getnframes()*2:
                     raise ValueError("truncated")
         except (wave.Error, EOFError, ValueError) as exc:
             raise HTTPException(422, "Use mono 16-bit PCM WAV audio, longer than 0 and no more than 30 seconds.") from exc
-        if hasattr(gnani, 'recognize'):
-            speech = await gnani.recognize(data, 'turn.wav', session['language'])
+        if hasattr(gnani, "recognize"):
+            speech = await gnani.recognize(data, "turn.wav", session["language"])
         else:
-            speech = {'transcript': await gnani.transcribe(data, 'turn.wav', session['language'])}
-        transcript = speech['transcript']
-        if speech.get('truncated') or not transcript.strip():
-            return {'transcript': '', 'speech': speech, **service.speech_retry(session, speech.get('truncated', False))}
+            speech = {"transcript": await gnani.transcribe(data, "turn.wav", session["language"])}
+        transcript = mask_mobile_numbers(speech["transcript"])
+        if speech.get("truncated") or not transcript.strip():
+            return {"transcript": "", "speech": {k:v for k,v in speech.items() if k!="transcript"},
+                    **service.speech_retry(session, speech.get("truncated", False))}
         result = await service.turn(session, transcript)
-        return {"transcript": transcript, "speech": {k: v for k, v in speech.items() if k != 'transcript'}, **result}
+        return {"transcript": transcript, "speech": {k:v for k,v in speech.items() if k!="transcript"}, **result}
 
     @app.post("/sessions/{sid}/speech", tags=["Gnani speech"])
     async def speech(body: Speech, session=Depends(worker)):
@@ -185,13 +196,25 @@ def create_app(settings=None, planner=None, gnani=None):
 
     @app.get("/anm/{sid}/overview", tags=["ANM"])
     def overview(session=Depends(anm)):
+        flags = store.rows("""SELECT f.*,p.name,p.household,w.village,v.created AS reported_at,
+                    (SELECT json_extract(j.value,'$.signal') FROM json_each(v.payload,'$.flags') j
+                     WHERE json_extract(j.value,'$.evidence_quote')=f.evidence_quote
+                     AND json_extract(j.value,'$.reason')=f.reason LIMIT 1) AS signal,
+                    json_extract(v.payload,'$.visit_date') AS visit_date,
+                    json_extract(v.payload,'$.visit_type') AS visit_type
+                    FROM flags f JOIN patients p ON p.id=f.patient_id JOIN workers w ON w.id=f.worker_id
+                    JOIN visits v ON v.id=f.visit_id AND v.patient_id=f.patient_id AND v.worker_id=f.worker_id
+                    ORDER BY v.created DESC, f.id""")
+        for flag in flags:
+            signal = flag.pop("signal")
+            flag["priority_reason"] = (priority_reason(flag["evidence_quote"], signal)
+                                       if flag["status"] != "reviewed" else None)
+        flags.sort(key=lambda f: not f["priority_reason"])
         return {"synthetic_data": True, "workers": workers(),
                 "patients": store.rows("""SELECT p.id,p.worker_id,p.name,p.household,p.category,
                     r.life_stage,r.birth_date,r.gestational_weeks,r.recorded_on
                     FROM patients p LEFT JOIN patient_profiles r ON r.patient_id=p.id ORDER BY p.worker_id,p.id"""),
-                "flags": store.rows("""SELECT f.*,p.name,p.household,w.village FROM flags f
-                    JOIN patients p ON p.id=f.patient_id JOIN workers w ON w.id=f.worker_id
-                    ORDER BY CASE WHEN f.status='pending' THEN 0 ELSE 1 END, f.rowid DESC"""),
+                "flags": flags,
                 "tasks": store.rows("SELECT * FROM tasks ORDER BY due_date"),
                 "visits": store.rows("SELECT * FROM visits ORDER BY created DESC LIMIT 100")}
 

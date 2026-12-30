@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AshaSathi · Walk through a visit</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6ef;color:#193d35;font:17px/1.5 system-ui,sans-serif}main{width:min(1080px,92%);margin:28px auto}header,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{font-size:23px;letter-spacing:-.6px}header button{margin-left:auto}button{cursor:pointer;background:white;font:inherit;font-weight:600;color:inherit;border:1px solid #cbd6cc;border-radius:12px;padding:11px 17px}button:hover,button:focus-visible{outline:3px solid #92bb90}button[aria-pressed=true],.primary{background:#174e40;color:white;border-color:#174e40}h1{font:normal clamp(37px,5vw,60px)/1.1 Georgia,serif;letter-spacing:-1.6px;margin:35px 0 10px}h2{font-size:25px;line-height:1.25;margin:10px 0}p{margin:8px 0 18px}small,footer{font-size:14px;color:#536860}nav{margin:23px 0}nav button{flex:1;text-align:left}nav span{display:block;font-weight:400;font-size:15px;opacity:.84}article,aside{border-radius:22px;padding:clamp(18px,3vw,32px);background:white;border:1px solid #dee4d9}aside{background:#e6efdf}section{display:grid;grid-template-columns:1.3fr 1fr;gap:18px}.tag{font-size:12px;letter-spacing:1.7px;font-weight:bold}audio{width:100%;display:block;margin:10px 0 19px}blockquote{margin:18px 0;padding:15px;background:#f3f6f1;border-radius:12px;font-size:18px}.urgent{color:#902a27;background:#fff1eb}hr{border:none;border-top:1px solid #b8cbb6;margin:20px 0}footer{margin-top:20px}#step{margin:0 0 16px;color:#56735d;font-weight:600}summary{cursor:pointer}details{margin-bottom:20px} @media(max-width:730px){section{grid-template-columns:1fr}nav{gap:6px}nav button{padding:10px;font-size:15px}nav span{font-size:13px}main{margin-top:15px}}
+</style>
+<main><header><img src="assets/mark.svg" width="40" alt=""><b>AshaSathi</b><button id="reset">Restart case</button></header>
+<h1>From a home visit to the ANM.</h1>
+<p>Choose a fictional case. Listen to the recorded conversation, check the draft and decide what happens next.</p>
+<nav aria-label="Case"></nav>
+<div id="step" aria-live="polite"></div>
+<section><article id="turn"></article><aside id="record"></aside></section>
+<footer>Interactive simulation · Synthetic data · Recorded 3 November 2026 · No microphone, live AI or patient database. Your choices stay in this tab and reset when you reload.</footer>
+</main>
+<script>
+const cases=[
+ {name:'Madhuri',topic:'Infant concern',lang:'Hindi',person:'Aarush · House 7',type:'Child visit',clip:'madhuri-concern',reply:'madhuri-reply-1',save:'hi-confirm',issue:true,
+  quote:'आज आरुष के घर सात पर विजिट की। उसकी माँ ने बताया कि बच्चा दूध नहीं पी रहा और पहले से कम सक्रिय है।',
+  facts:'His mother reports that the baby is not feeding and is less active than before.'},
+ {name:'Hema',topic:'Check measurements',lang:'Hindi',person:'Reena · House 8',type:'Pregnancy follow-up',clip:'hema-report',reply:'hema-reply-2',save:'hi-confirm',schedule:'hema-schedule',
+  quote:'आज रीना के घर आठ पर विजिट की। बीपी एक सौ अठारह बटे अठहत्तर है। वजन उनसठ किलो है। परिवार ने कोई नई परेशानी नहीं बताई।',
+  facts:'Blood pressure 118/78 · Weight 59 kg. The family reported no new concerns.'},
+ {name:'Rekha',topic:'Routine visit',lang:'Gujarati',person:'Kavya · House 5',type:'Pregnancy follow-up',clip:'rekha-report',reply:'rekha-reply-2',save:'gu-confirm',schedule:'rekha-schedule',
+  quote:'આજે કાવ્યાના ઘર નંબર પાંચ પર ગર્ભાવસ્થાની નિયમિત મુલાકાત લીધી. કોઈ નવી તકલીફ જણાવી નથી.',
+  facts:'Routine pregnancy visit. No new problems were reported.'}
+];
+let selected=0,stage=0;
+const get=id=>document.getElementById(id);
+const audio=(clip,label)=>`<small>${label}</small><audio controls preload="none" aria-label="${label}" src="assets/showcase-audio-v2/${clip}.wav"></audio>`;
+const button=(act,label)=>`<button class="primary" data-action="${act}">${label}</button>`;
+function show(){
+ const c=cases[selected], saved=stage===2||stage===3;
+ document.querySelectorAll('audio').forEach(a=>a.pause());
+ document.querySelector('nav').innerHTML=cases.map((x,i)=>`<button data-case="${i}" aria-pressed="${selected===i}">${x.name} · ${x.lang}<span>${x.topic}</span></button>`).join('');
+ get('step').textContent=['01   /   ASHA report','02   /   Check the readback','03   /   ANM dashboard','04   /   Review recorded','Draft discarded'][stage];
+ let content='';
+ if(stage===0) content=`<h2>${c.name} reports a visit</h2>${c.schedule?`<details><summary>Listen to the schedule request</summary>${audio(c.schedule,'Who should I visit today?')}${audio(c.schedule.split('-')[0]+'-reply-1',c.person)}</details>`:''}${audio(c.clip,'ASHA · '+c.lang)}<blockquote lang="${c.lang==='Hindi'?'hi':'gu'}">${c.quote}</blockquote><p>${c.facts}</p>${button('draft','See the draft →')}`;
+ if(stage===1) content=`<h2>Does the draft match?</h2>${audio(c.reply,'AshaSathi · Readback')}<p>${c.facts}</p><p>${c.issue?'This concern will enter the review queue only after confirmation.':c.name==='Hema'?'Listen for both measurements twice before saving.':'Check the person and household before saving.'}</p>${audio(c.save,'ASHA · Example of spoken approval')}<div class="line">${button('confirm','Confirm & save')}<button data-action="discard">Discard</button></div>`;
+ if(stage===2) content=`<h2>${c.issue?'Review first · '+c.person:'Visit recorded'}</h2><p>${c.facts}</p>${c.issue?`<blockquote class="urgent">“बच्चा दूध नहीं पी रहा और पहले से कम सक्रिय है।”</blockquote><p>As the ANM, review the supporting words and choose a status.</p><div class="line">${button('follow','Needs follow-up')}<button data-action="review">Mark reviewed</button></div>`:`<p>The visit is in the patient history. No concern was flagged.</p>${button('next','Try another case →')}`}`;
+ if(stage===3) content=`<h2>${outcome}</h2><p>${outcome==='Follow-up needed'?'Aarush remains on the open review list.':'The report moves out of the open queue.'} Madhuri can see the updated status in her reports.</p>${button('next','Try another case →')}`;
+ if(stage===4) content='<h2>Nothing was saved</h2><p>No visit or review was created.</p>'+button('restart','Try again');
+ get('turn').innerHTML=content;
+ get('record').innerHTML=`<div class="tag">${saved?'PATIENT HISTORY':stage===1?'UNSAVED DRAFT':'VISIT DETAILS'}</div><h2>${c.person}</h2><p>${c.type}<br>3 November 2026 · ${c.name}</p>${stage===1||saved?'<p>'+c.facts+'</p>':''}<hr><div class="tag">ANM · OPEN REPORTS</div>${saved&&c.issue&&outcome!=='Reviewed'?'<blockquote class="urgent"><b>1 · Aarush</b><br>Feeding and activity concern<br>'+outcome+'</blockquote>':''}<p>Meena · Earlier routine follow-up<br><small>Pending since 1 November</small></p><small>${saved?'Visit saved in this simulation.':'The queue stays unchanged until the ASHA confirms.'}</small>`;
+}
+let outcome='Pending';
+function reset(i){selected=i;stage=0;outcome='Pending';show()}
+get('reset').onclick=()=>reset(selected);
+document.querySelector('nav').onclick=e=>{const b=e.target.closest('[data-case]');if(b) reset(Number(b.dataset.case))};
+get('turn').onclick=e=>{
+ const a=e.target.dataset.action;
+ if(!a)return;
+ if(a==='next'||a==='restart')return reset(a==='next'?(selected+1)%cases.length:selected);
+ if(stage===0&&a==='draft')stage=1;
+ else if(stage===1&&a==='confirm')stage=2;
+ else if(stage===1&&a==='discard')stage=4;
+ else if(stage===2&&cases[selected].issue&&['review','follow'].includes(a)){outcome=a==='review'?'Reviewed':'Follow-up needed';stage=3}
+ show();
+};
+document.addEventListener('error',e=>{
+ if(e.target.tagName==='AUDIO')e.target.replaceWith(' Audio unavailable. Continue using the text.');
+},true);
+document.addEventListener('play',e=>document.querySelectorAll('audio').forEach(a=>{if(a!==e.target)a.pause()}),true);
+show();
+</script></html>

@@ -47,6 +47,7 @@ def test_new_patient_visit_and_flag_are_atomic_and_worker_scoped(tmp_path):
     anm = c.post("/anm/sessions", json={"pin": "5678"}).json()
     overview = c.get(f"/anm/{anm['session_id']}/overview", headers={"Authorization": "Bearer " + anm["token"]}).json()
     assert overview["flags"][0]["patient_id"] == new["id"]
+    assert overview["flags"][0]["priority_reason"] == "Worsening reported"
     other, oh = login(c, worker="asha-01")
     assert new["id"] not in {p["id"] for p in c.get(f"/sessions/{other}/records", headers=oh).json()["patients"]}
 
@@ -123,3 +124,24 @@ def test_another_new_person_does_not_overwrite_the_active_draft(tmp_path):
     assert reply.status_code == 200 and reply.json()["state"] == "clarification"
     pending = c.get(base + "/draft", headers=h).json()
     assert pending["id"] == original["draft_id"] and pending["payload"]["new_patient"]["name"] == "दिव्य"
+
+
+def test_new_patient_priority_when_planner_omits_flag(tmp_path):
+    plan = new_plan()
+    plan["visit"]["flags"] = []
+    c = make_client(tmp_path, FixedPlanner(plan))
+    sid, h = login(c, language="hi-IN", worker="asha-02")
+    path = f"/sessions/{sid}/turn"
+    draft = c.post(path, headers=h, json={"text": TEXT}).json()
+    assert draft["state"] == "awaiting_confirmation"
+    assert not c.app.state.store.rows("SELECT * FROM flags")
+    assert c.post(path, headers=h, json={"text": "सही है"}).json()["state"] == "confirmed"
+    anm = c.post("/anm/sessions", json={"pin": "5678"}).json()
+    url = f"/anm/{anm['session_id']}"
+    headers = {"Authorization": "Bearer " + anm["token"]}
+    flag, = c.get(url + "/overview", headers=headers).json()["flags"]
+    assert flag["priority_reason"] == "Worsening reported"
+    assert flag["evidence_quote"] in TEXT
+    assert c.post(url + "/flags/" + flag["id"] + "/review", headers=headers,
+                  json={"status": "reviewed", "note": "Checked report"}).is_success
+    assert c.get(url + "/overview", headers=headers).json()["flags"][0]["priority_reason"] is None
