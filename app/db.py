@@ -50,6 +50,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS drafts (
                   id TEXT PRIMARY KEY, session_id TEXT NOT NULL, revision INTEGER NOT NULL,
                   payload TEXT NOT NULL, transcript TEXT NOT NULL, state TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS draft_dialogue (
+                  draft_id TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
+                  prompt TEXT, asked_concern INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS conversation_messages (
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
                   session_id TEXT NOT NULL REFERENCES sessions(id),

@@ -411,3 +411,26 @@ def test_explicit_patient_switch_after_single_person_schedule(tmp_path, name):
     assert draft['proposed']['patient_id'] == 'p-03'
     assert turn(client, path, headers, 'confirm')['state'] == 'confirmed'
     assert app.state.store.focus(session_id)['patient_id'] == 'p-03'
+
+
+@pytest.mark.parametrize("language,phrase", [
+    ("hi-IN", "वजन गलत है, 60 किलो है।"),
+    ("gu-IN", "વજન ખોટું છે ૬૦ કિલો છે."),
+])
+def test_spoken_weight_change_needs_new_confirmation(tmp_path, language, phrase):
+    from app.service import explicit_measurement_change
+    assert explicit_measurement_change(phrase) == "measure_weight"
+    assert explicit_measurement_change(phrase + " और चक्कर भी हैं") is None
+    _, client, path, headers, planner = setup(tmp_path, report(
+        observations="Dizziness, વજન 59 કિલો છે", weight_kg=59, bp_systolic=118, bp_diastolic=78), language=language)
+    first = turn(client, path, headers, "Reena house 14 dizziness 59 kg 118/78")
+    async def decide(*args):
+        return "measure_weight"
+    planner.turn_decision = decide
+    revised = turn(client, path, headers, phrase)
+    assert revised["state"] == "awaiting_confirmation"
+    assert revised["revision"] > first["revision"]
+    assert revised["proposed"]["visit"] == {**first["proposed"]["visit"], "weight_kg": 60}
+    assert "60" in revised["text"] and "59" not in revised["text"]
+    assert client.post(path + f"/drafts/{first['draft_id']}/confirm", headers=headers,
+                       json={"revision": first["revision"]}).status_code == 409

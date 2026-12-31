@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AshaSathi · Voice check</title>
+<style>
+body{max-width:780px;margin:4vh auto;padding:0 20px;background:#f4f6ee;color:#193d35;font:17px/1.5 system-ui}
+h1{font:normal 40px Georgia}button,input{font:inherit;padding:10px;border-radius:9px;border:1px solid #245444}button{background:#245444;color:white;cursor:pointer}input{width:85px}button:disabled{opacity:.55}article{padding:20px;background:white;border:1px solid #dfe6d9;border-radius:16px;margin:14px 0}audio{display:block;max-width:100%;margin-top:10px}small{color:#536860}
+</style>
+<h1>Voice check</h1>
+<p>Reena · House 14 · Fictional pregnancy visit</p>
+<p>Run a simulated conversation using live Gnani speech and Evon. Each test uses API credits, keeps a session transcript and requests cancellation after readback. No microphone needed.</p>
+<label>ASHA PIN <input id="pin" type="password" autocomplete="off" value="1234"></label>
+<button data-lang="hi-IN">Run Hindi</button>
+<button data-lang="gu-IN">Run Gujarati</button>
+<p role="status" id="status">Ready</p><section></section>
+<script>
+const examples={
+ 'hi-IN':['आज रीना के घर चौदह पर गर्भावस्था की विजिट की। वह कह रही है कि तबीयत पहले से खराब है।','कल शाम से चक्कर आ रहे हैं। वजन उनसठ किलो है। बीपी नहीं मापा।','वजन गलत है, साठ किलो है।','इस रिपोर्ट को रद्द कर दो।'],
+ 'gu-IN':['આજે રીનાની ગર્ભાવસ્થાની મુલાકાત લીધી. તે કહે છે કે તબિયત પહેલાં કરતાં ખરાબ છે.','ગઈ કાલ સાંજથી ચક્કર આવે છે. વજન ઓગણસાઠ કિલો છે. બીપી માપ્યું નથી.','વજન ખોટું છે, સાઠ કિલો છે.','આ નોંધ રદ કરી દો.']
+};
+const statusLine=document.querySelector('#status'), log=document.querySelector('section');
+const buttons=document.querySelectorAll('button');
+function line(tag,text,box=log){const el=document.createElement(tag);el.textContent=text;box.append(el);return el}
+function playClip(data,box){const a=line('audio','',box);a.controls=true;a.src=URL.createObjectURL(data)}
+async function run(language){
+ buttons.forEach(b=>b.disabled=true);
+ log.querySelectorAll('audio').forEach(a=>URL.revokeObjectURL(a.src));log.replaceChildren();
+ let session,base='',draft=false;
+ async function post(path,data){
+   const form=data instanceof FormData,headers=form?{}:{'Content-Type':'application/json'};
+   if(session)headers.Authorization='Bearer '+session.token;
+   const res=await fetch(base+path,{method:'POST',headers,body:form?data:JSON.stringify(data)});
+   if(!res.ok)throw Error(path+' returned '+res.status);
+   return path==='/speech'?res.blob():res.json()
+ }
+ try{
+   statusLine.textContent='Opening a new session…';
+   session=await post('/sessions',{language,worker_id:'asha-01',pin:document.querySelector('#pin').value});
+   base='/sessions/'+session.session_id;
+   let before,passed=false;
+   for(const [i,text] of examples[language].entries()){
+     statusLine.textContent='Processing turn '+(i+1)+' of 4…';
+     const box=line('article','');line('small','ASHA · '+language,box);
+     const clip=await post('/speech',{text});playClip(clip,box);
+     const form=new FormData();form.append('file',clip,'fictional.wav');
+     const r=await post('/audio',form);
+     line('p',r.transcript,box);
+     line('small',['AshaSathi',r.state,r.asked_field,r.question_source,r.limited_mode?'limited mode':''].filter(Boolean).join(' · '),box);
+     line('p',r.text,box);
+     if(r.proposed?.visit){
+       const v=r.proposed.visit;
+       line('small',[r.proposed.patient_id,v.observations,v.weight_kg && v.weight_kg+' kg',...v.not_measured.map(k=>k+' unavailable')].filter(Boolean).join(' · '),box)
+     }
+     if(i===1)before=r.proposed;
+     if(i===2 && before && r.proposed){
+       const {weight_kg:old,...a}=before.visit;
+       const {weight_kg:value,...b}=r.proposed.visit;
+       passed=old===59 && value===60 && before.patient_id==='p-01' && r.proposed.patient_id==='p-01'
+         && JSON.stringify(a)===JSON.stringify(b) && r.state==='awaiting_confirmation';
+       line('small',passed?'Verified 59 → 60 kg and preserved other fields':'Check expected 59 → 60 kg and draft details',box)
+     }
+     if(r.proposed)draft=true;
+     if(r.state==='cancelled')draft=false;
+     playClip(await post('/speech',{text:r.text}),box);
+   }
+   statusLine.textContent=draft?'Review transcript · draft still open':passed?'Finished · correction passed':'Finished · check transcript below';
+ }catch(e){statusLine.textContent=e.message}
+ finally{buttons.forEach(b=>b.disabled=false)}
+}
+buttons.forEach(b=>b.onclick=()=>run(b.dataset.lang));
+</script></html>

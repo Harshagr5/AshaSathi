@@ -141,7 +141,7 @@ def create_app(settings=None, planner=None, gnani=None):
         if result:
             result["payload"] = json.loads(result["payload"])
             if result["stage"] == "collecting":
-                result["prompt"] = collection_question(result["asked_field"], session["language"])
+                result["prompt"] = result.get("prompt") or collection_question(result["asked_field"], session["language"])
         return result
 
     @app.get("/sessions/{sid}/patients/{patient_id}/visits", tags=["Worker"])

@@ -27,6 +27,21 @@ Hema asks who she should visit today. She reports Reena’s blood pressure and w
 
 The optional network seed creates 180 fictional worker accounts. The showcase adds a month of history and future visits for Hema in Ramgarh, Rekha in Sonapur and Madhuri in Ambapara.
 
+## How the voice conversation works
+
+Gnani Prisma transcribes the worker’s speech. Evon 3.5 interprets the request, and Gnani speech synthesis reads the reply aloud. The worker can give several details in one turn, answer a follow-up, check the draft and approve or discard it. The browser simulates the phone experience using fictional records.
+
+### From guided questions to contextual follow-ups
+
+- The original guided flow collected observations, blood pressure and weight in sequence. Evon can now ask what changed when the worker reports a vague concern, using the current draft and a previous visit summary for that patient. A local prompt covers timeouts and invalid questions.
+- A worker can report dizziness, weight and an unmeasured BP together. The draft distinguishes an unavailable reading from a missing answer. The assistant repeats measurements before asking for approval.
+- During readback, correct a single measurement by voice. For example, say “वजन गलत है, 60 किलो है” or “વજન ખોટું છે, ૬૦ કિલો છે.” AshaSathi reads back the change and requests fresh confirmation. The earlier draft revision expires. A worker can also correct a BP pair, such as “BP 118/78”.
+- A spoken number can be misheard. Listen to the revised reading before confirming. A confirmed concern enters the ANM review queue. Cancelling discards the draft.
+
+### Reproduce a voice correction
+
+With the local server running and Gnani credentials configured, open [Voice check](http://127.0.0.1:8080/assets/voice-check.html). Select Hindi or Gujarati. The four turns introduce a fictional concern, report 59 kg with BP unavailable, change the weight to 60 kg and request cancellation. The page compares the draft with the scripted values and checks that other visit fields are preserved. Each run uses live API credits and retains a session transcript.
+
 ## Local setup
 
 Use Python 3.11 or later. From a fresh checkout, run

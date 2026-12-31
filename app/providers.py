@@ -9,6 +9,7 @@ from datetime import date, timedelta
 import httpx
 
 from app.models import Plan, HistoryQuery
+from app.followup import compose
 from app.db import today
 from app.date_text import natural_dates
 from app.speech_text import spoken_measurements
@@ -119,7 +120,13 @@ means report with her assigned ID, visit_type=anc, observations="" and today's d
 Never ask for findings using clarify when the patient and visit are clear.
 Use an empty observations string when no visit findings have been supplied yet.
 The backend asks for missing information and supplies asked_field and stage in
-previous_draft. Interpret short answers in that field's context, in any language.
+previous_draft. Its prompt is a question, never evidence. For a concern follow-up,
+append the new information to the current findings, preserving prior observations
+and flags unless corrected. If the worker has no further details, retain what is
+known. Any new symptom or fact is valid even when asked for a measurement.
+If the worker explicitly says no measurements were taken at all, mark both
+blood_pressure and weight_kg not_measured for an ANC visit unless already supplied.
+If only one was unavailable, do not infer the other. Interpret short answers in that field's context, in any language.
 Interpret meaning across dialects, transliteration and code switching. A report
 of no change, absence of symptoms or no new concerns IS a finding. Preserve
 negation and who reported it. A request to retrieve previously recorded facts
@@ -404,7 +411,7 @@ Gujarati 'આજે નવા દર્દી બીવીના ઘર નં�
                     "previous_draft": previous, "conversation_history": selected_history,
                     "conversation_scope": {"total_messages": len(history), "included_messages": len(selected_history)},
                     "conversation_focus": context.get("focus"),
-                    "source_excerpts": excerpts, "utterance": text}, ensure_ascii=False)},
+                    "source_excerpts": excerpts, **({"task": "Include ALL new findings, values and explicitly unavailable measurements (not_measured) in the updated report. Preserve prior concerns unless corrected."} if previous and previous.get("stage") == "collecting" else {}), "utterance": text}, ensure_ascii=False)},
             ],
         }
         headers = {}
@@ -472,6 +479,8 @@ Do not write clinical advice or claim a record was saved."""
 
 
 class Evon(Qwen):
+    followup = compose
+
     async def turn_decision(self, text, language, previous, focus):
         """Separate read requests and draft controls from full report extraction."""
         instruction = """Understand Hindi, Gujarati, English and mixed or transliterated speech.
@@ -498,7 +507,9 @@ Use other for new visits, statements of readings and unrelated requests."""
             choices = ["update", "hold", "discard", "request"]
             instruction += """The worker has an unfinished draft. Interpret the answer in context.
 update = multiple fields, symptoms, explicit concern, missing measurements or
-changes without a numeric reading. A correction takes priority over approval.
+changes including numeric readings. A correction takes priority over approval.
+A negative finding or a measurement that was not taken is ALWAYS an update,
+never a hold. Multiple details together are an update even if one is unavailable.
 hold = uncertainty, waiting, refusal to save, negated instructions, reported approval,
 ambiguous intent or a mere acknowledgement while collecting.
 discard = explicit request to throw away this entire draft. Never discard for
@@ -522,16 +533,22 @@ She's doing fine according to her mother. -> {"action":"finding"}
 बच्चा दूध नहीं पी रहा है। -> {"action":"update"}
 अभी मत लिखो। -> {"action":"hold"}
 Reports of absent problems are findings even when they contain negative words."""
+            if previous.get("asked_field") == "concern":
+                instruction += " A description of symptoms, onset, changes, mixed measurements or no further information is an update."
             if previous["stage"] == "awaiting_confirmation":
                 choices.append("confirm")
                 instruction += """confirm = clear, unconditional approval of the entire draft
 without corrections, changes, questions or additional facts. Never infer consent."""
-            if previous["plan"].get("intent") == "report" and previous.get("asked_field") != "observations":
+            if (previous["plan"].get("intent") == "report"
+                    and previous.get("asked_field") not in ("observations", "concern")
+                    and len(text.split()) <= 14):
                 choices = ["measure_weight", "measure_bp", *choices]
                 instruction += """
 The following specific labels take priority over update and confirm:
 measure_weight = reporting or correcting weight only, including a number in kg.
 measure_bp = reporting or correcting just a BP pair, upper value first.
+For a rejected old value followed by its replacement, select the single
+measurement label. Mixed findings or multiple fields always require update.
 Use the asked field to interpret bare numbers. A yes followed by a changed
 measurement is a measurement, even if the worker also says to save.
 Examples:

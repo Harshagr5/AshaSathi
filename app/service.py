@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import sqlite3
@@ -43,6 +44,34 @@ def english_name(patient):
     return name
 
 
+def without_redundant_readings(note, visit):
+    """Speak structured measurements once per readback, retaining original evidence."""
+    if visit.get("weight_kg") is not None:
+        note = re.sub(r"(?:वजन|वज़न|વજન|weight)\s*(?:is\s+)?\d+(?:\.\d+)?\s*(?:kg\b|किलो|કિલો)(?:\s+(?:है|છે))?",
+                      "", note, flags=re.I)
+    if visit.get("bp_systolic") and visit.get("bp_diastolic"):
+        note = re.sub(r"(?:bp|बीपी|બીપી|blood pressure)\s*:?\s*\d{2,3}\s*/\s*\d{2,3}(?:\s+(?:है|છે))?",
+                      "", note, flags=re.I)
+    return re.sub(r",\s*,", ",", note).strip(" ,")
+
+
+def explicit_measurement_change(text):
+    """Only intercept a single labelled replacement, leaving mixed replies to Evon."""
+    phrase = norm(text).strip(" ।.!")
+    weight = r"(?:व[जज़]+न|વજન|weight)"
+    pressure = r"(?:bp|बीपी|બીપી|blood pressure)"
+    correction = r"(?:गलत है|ખોટું છે|is wrong|wrong|सुधारें|સુધારો|correct)"
+    prefix = rf"(?:{correction}[ ,।.]+)?"
+    suffix = r"(?:\s+(?:है|છે|लिखो|લખો))?"
+    for action, label, reading in (
+        ("measure_weight", weight, r"\d{1,3}(?:\.\d+)?\s*(?:kg|किलो|કિલો)"),
+        ("measure_bp", pressure, r"\d{2,3}\s*(?:/|over|बटा|પર)\s*\d{2,3}"),
+    ):
+        if re.fullmatch(rf"{prefix}{label}\s*(?:{correction}[ ,।.]+|is |હવે )?{reading}{suffix}", phrase):
+            return action
+    return None
+
+
 def guided_update(action, text, previous, patients):
     """Apply a single, unambiguous answer to the active visit in spoken order."""
     if not previous or previous["plan"]["intent"] != "report":
@@ -53,6 +82,18 @@ def guided_update(action, text, previous, patients):
            for p in patients):
         return None
     numbers = re.findall(r"\d+(?:\.\d+)?", text)
+    if previous["stage"] == "awaiting_confirmation" and action in ("measure_weight", "measure_bp"):
+        visit = current["visit"]
+        old = ([visit.get("weight_kg")] if action == "measure_weight"
+               else [visit.get("bp_systolic"), visit.get("bp_diastolic")])
+        if len(numbers) == 2 * len(old):
+            halves = [list(map(float, numbers[:len(old)])), list(map(float, numbers[len(old):]))]
+            if halves.count(old) != 1:
+                raise HTTPException(422, "Please repeat the measurement clearly.")
+            # Leave the direction of a correction to semantic extraction.
+            return None
+        if len(numbers) != len(old):
+            return None
     if action == "finding" and previous["asked_field"] == "observations" and not numbers:
         if len(text) > 2000 or "?" in text:
             return None
@@ -182,7 +223,9 @@ class Service:
         return self.reply(session, text, state='clarification', speech_issue='truncated' if truncated else 'no_speech')
 
     def pending(self, sid):
-        rows = self.store.rows("SELECT * FROM drafts WHERE session_id=? AND state='pending'", (sid,))
+        rows = self.store.rows("""SELECT d.*, q.prompt, COALESCE(q.asked_concern,0) AS asked_concern
+            FROM drafts d LEFT JOIN draft_dialogue q ON q.draft_id=d.id
+            WHERE d.session_id=? AND d.state='pending'""", (sid,))
         return rows[0] if rows else None
 
     def cancel(self, session, pending=None):
@@ -217,6 +260,9 @@ class Service:
             if plan.patient_id not in patients:
                 raise HTTPException(403, "That patient is not assigned to this worker.")
             patient = patients[plan.patient_id]
+            houses = re.findall(r"(?:\bhouse(?:hold)?|घर|ઘર)\s*(?:number|no\.?|नंबर|नम्बर|નંબર)?\s*(\d+)(?![\w/-])", source, re.I)
+            if houses and household_key(houses[-1]) != household_key(patient["household"]):
+                raise HTTPException(422, "Please identify the patient by name and household.")
             # A correction can inherit the previously resolved patient. Otherwise a
             # roster name/identifier must actually be present in the caller's words.
             inherited = previous and previous["plan"].get("patient_id") == plan.patient_id
@@ -250,7 +296,7 @@ class Service:
                 if value is not None and float(value) not in spoken_numbers:
                     raise HTTPException(422, f"Please repeat {field} clearly. Its value was not found in the transcript.")
             if visit.not_measured and not any(word in norm(source) for word in (
-                "not measured", "not taken", "unavailable", "unknown", "don't know", "not available",
+                "no measurements", "didn't measure", "did not measure", "not measured", "not taken", "unavailable", "unknown", "don't know", "not available",
                 "नहीं", "नही", "पता नहीं", "मालूम नहीं", "નથી", "નહીં", "ખબર નથી")):
                 raise HTTPException(422, "Please clarify which measurement was not taken.")
             if visit.bp_systolic is not None or visit.bp_diastolic is not None:
@@ -326,7 +372,7 @@ class Service:
         if not semantic and is_confirmation(text):
             if pending:
                 if pending["stage"] == "collecting":
-                    return self.reply(session, collection_question(pending["asked_field"], language),
+                    return self.reply(session, pending.get("prompt") or collection_question(pending["asked_field"], language),
                         state="collecting", draft_id=pending["id"], revision=pending["revision"],
                         proposed=json.loads(pending["payload"]), asked_field=pending["asked_field"])
                 return self.confirm(session, pending["id"], pending["revision"])
@@ -346,7 +392,7 @@ class Service:
                 context["focus"] = {"patient_id": None, "history_query": None}
                 self.store.set_focus(sid, None)
         previous = {"plan": json.loads(pending["payload"]), "transcript": pending["transcript"],
-                    "stage": pending["stage"], "asked_field": pending["asked_field"]} if pending else None
+                    "stage": pending["stage"], "asked_field": pending["asked_field"], "prompt": pending.get("prompt")} if pending else None
         action = "other"
         plan = None
         # Exact schedule requests and answers to a single pending measurement
@@ -354,14 +400,17 @@ class Service:
         if isinstance(self.planner, Evon) and (not pending or pending["stage"] == "collecting"):
             plan = await LocalCommands().plan(text, context, language, previous)
         if semantic and plan is None:
-            action = await self.planner.turn_decision(text, language, previous, context["focus"])
+            if isinstance(self.planner, Evon) and pending and pending["stage"] == "awaiting_confirmation" and previous["plan"]["intent"] == "report":
+                action = explicit_measurement_change(text)
+            if not action or action == "other":
+                action = await self.planner.turn_decision(text, language, previous, context["focus"])
             if pending and action == "confirm" and pending["stage"] == "awaiting_confirmation" and not confirmation_needs_caution(text):
                 return self.confirm(session, pending["id"], pending["revision"])
             if pending and action == "discard" and not cancellation_is_negated(text):
                 return self.cancel(session, pending)
             if action in ("hold", "confirm", "discard") or (pending and action == "other"):
                 if pending and pending["stage"] == "collecting":
-                    return self.reply(session, collection_question(pending["asked_field"], language),
+                    return self.reply(session, pending.get("prompt") or collection_question(pending["asked_field"], language),
                         state="collecting", draft_id=pending["id"], revision=pending["revision"],
                         proposed=previous["plan"], asked_field=pending["asked_field"])
                 return self.reply(session, message(language,
@@ -416,7 +465,46 @@ class Service:
             same_new_person = plan.new_patient and old_person and norm(plan.new_patient.name) == norm(old_person["name"])
             if same_patient or same_new_person:
                 visit_fields = plan.visit.model_dump(exclude_unset=True)
-                plan.visit = Visit.model_validate({**previous["plan"]["visit"], **visit_fields})
+                old_visit = previous["plan"]["visit"]
+                if previous["stage"] == "awaiting_confirmation" and action in ("measure_weight", "measure_bp"):
+                    fields = ("weight_kg",) if action == "measure_weight" else ("bp_systolic", "bp_diastolic")
+                    values = [visit_fields.get(field) for field in fields]
+                    if None in values or values == [old_visit.get(field) for field in fields]:
+                        raise HTTPException(422, "Please repeat the measurement clearly.")
+                    visit_fields = {field: visit_fields[field] for field in fields}
+                if previous["stage"] == "collecting":
+                    # A model may mark both measurements unavailable despite a
+                    # spoken weight. Preserve the complete reply for readback.
+                    weights = re.findall(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*(?:kg\b|किलो|કિલો)", text, re.I)
+                    if (len(weights) == 1 and "weight_kg" in visit_fields.get("not_measured", [])
+                            and not old_visit.get("weight_kg") and not visit_fields.get("weight_kg")):
+                        # Recover only a direct, unambiguous weight statement paired
+                        # with a separate explicit statement that BP was not taken.
+                        measurement = re.search(
+                            r"(?:वजन|वज़न|વજન|weight)\s*(?:is\s+)?\d+(?:\.\d+)?\s*(?:kg\b|किलो|કિલો)"
+                            r"\s*(?:है|છે)?[.,।\s]+(?:bp|बीपी|બીપી|blood pressure)\s*"
+                            r"(?:नहीं मापा|मापा नहीं|માપ્યું નથી|નથી માપ્યું|(?:was )?not (?:taken|measured))[.।\s]*$",
+                            text, re.I)
+                        if not measurement or not 0 < float(weights[0]) <= 500:
+                            raise HTTPException(422, "Please clarify which measurement was not taken.")
+                        visit_fields["weight_kg"] = float(weights[0])
+                        visit_fields["not_measured"] = ["blood_pressure"]
+                        extra = text[:measurement.start()].strip(" ,।.")
+                        if extra and extra not in visit_fields.get("observations", ""):
+                            visit_fields["observations"] = old_visit["observations"] + " " + extra
+                    # An answer about a new problem should not erase earlier readings.
+                    for key in ("bp_systolic", "bp_diastolic", "weight_kg", "gestational_weeks", "hemoglobin_g_dl"):
+                        if visit_fields.get(key) is None and old_visit.get(key) is not None:
+                            visit_fields.pop(key, None)
+                    if not visit_fields.get("observations"):
+                        visit_fields.pop("observations", None)
+                    if not visit_fields.get("flags"):
+                        visit_fields.pop("flags", None)
+                    if old_visit.get("visit_type") == "anc" and visit_fields.get("visit_type") == "other":
+                        visit_fields.pop("visit_type")
+                    visit_fields["not_measured"] = sorted(set(old_visit.get("not_measured", []))
+                                                            | set(visit_fields.get("not_measured", [])))
+                plan.visit = Visit.model_validate({**old_visit, **visit_fields})
                 if (action == "update" and previous["stage"] == "awaiting_confirmation"
                         and plan.model_dump(mode="json") == previous["plan"]):
                     return self.reply(session, message(language,
@@ -548,7 +636,7 @@ class Service:
         text = message(language, f"{name}, house {patient['household']}. Visit {visit['visit_date']}.",
                        f"{name}, घर {patient['household']}। विजिट {visit['visit_date']}।",
                        f"{name}, ઘર {patient['household']}. મુલાકાત {visit['visit_date']}.")
-        text += " " + visit["observations"]
+        text += " " + without_redundant_readings(visit["observations"], visit)
         measurements = self.measurement_readback(visit, language)
         if measurements:
             text += ' ' + measurements
@@ -562,13 +650,54 @@ class Service:
         if visit.get("next_visit_date"):
             text += message(language, f" Next visit {visit['next_visit_date']}.", f" अगली विजिट {visit['next_visit_date']}।", f" આગામી મુલાકાત {visit['next_visit_date']}.")
         if visit.get("flags"):
-            reasons = [f["reason"] for f in visit["flags"]
+            reasons = [without_redundant_readings(f["reason"], visit) for f in visit["flags"]
                        if norm(f["reason"]).rstrip(".।") not in norm(visit["observations"])]
             text += message(language, " Flagged for ANM review", " ANM समीक्षा के लिए चिन्हित", " ANM સમીક્ષા માટે ચિહ્નિત")
-            if reasons:
-                text += ": " + ". ".join(dict.fromkeys(reasons))
+            if any(reasons):
+                text += ": " + ". ".join(dict.fromkeys(filter(None, reasons)))
             text = text.rstrip("।. ") + ("।" if language == "hi-IN" else ".")
         return text
+
+    async def next_question(self, plan, context, language, missing, pending):
+        if not hasattr(self.planner, "followup") or plan.intent != "report":
+            return None
+        visit = plan.visit
+        if "repeat_bp" in missing or (pending and (not missing or pending["stage"] == "awaiting_confirmation")):
+            return None
+        topics = list(missing)
+        if "observations" in topics:
+            topics = ["observations"]
+        elif not (pending and pending.get("asked_concern")) and not any(
+                f.signal in ("serious_symptom", "urgent_help") for f in visit.flags):
+            if missing or visit.flags:
+                topics.append("concern")
+        if not topics:
+            return None
+        if not missing:
+            topics.append("readback")
+        # Scope history after patient resolution. Only a prior summary goes to
+        # the question writer, never to the extractor or today's visit fields.
+        prior = max((r["payload"] for r in context["visits"]
+                     if r["patient_id"] == plan.patient_id and r["payload"]["visit_date"] < str(visit.visit_date)),
+                    key=lambda v: v["visit_date"], default=None)
+        recent = ({"visit_type": prior.get("visit_type"),
+                   "observations": mask_mobile_numbers(prior.get("observations", "")[:240])}
+                  if prior else None)
+        current = {"visit_type": visit.visit_type, "observations": visit.observations,
+                   "unavailable": visit.not_measured, "concerns": [f.signal for f in visit.flags]}
+        names = self.draft_patient(plan, context)["names"]
+        for name in names:
+            if name:
+                for summary in (current, recent):
+                    if summary and summary.get("observations"):
+                        summary["observations"] = re.sub(re.escape(name), "", summary["observations"], flags=re.I)
+        try:
+            result = await asyncio.wait_for(self.planner.followup(language, current, topics, recent,
+                pending and pending.get("prompt")), timeout=3)
+            if result and not any(name and norm(name) in norm(result[1]) for name in names):
+                return result
+        except (TimeoutError, ProviderError):
+            return None
 
     async def save_draft(self, session, plan, source, pending):
         draft_id = pending["id"] if pending else str(uuid.uuid4())
@@ -585,9 +714,14 @@ class Service:
         missing = missing_visit_fields(plan)
         if retry_bp:
             missing = ["repeat_bp"] + [key for key in missing if key not in ("blood_pressure", "bp_systolic", "bp_diastolic")]
+        question = await self.next_question(plan, context, session["language"], missing, pending)
+        if question and question[0] == "concern":
+            missing.insert(0, "concern")
         stage = "collecting" if missing else "awaiting_confirmation"
-        asked_field = missing[0] if missing else None
-        if plan.intent == "report":
+        asked_field = question[0] if question else (missing[0] if missing else None)
+        if missing:
+            text = question[1] if question else collection_question(asked_field, session["language"])
+        elif plan.intent == "report":
             patient = self.draft_patient(plan, context)
             view = await self.localized_visit(plan.visit.model_dump(mode="json"), session["language"])
             text = self.render_visit(view, patient, session["language"])
@@ -595,6 +729,15 @@ class Service:
             if measurements:
                 text += message(session['language'], ' Repeating the measurements to check: ',
                     ' जाँच के लिए माप दोहरा रही हूँ: ', ' તપાસ માટે માપ ફરી કહું છું: ') + measurements
+            if pending and pending["stage"] == "awaiting_confirmation":
+                old = json.loads(pending["payload"])["visit"]
+                changed = {key: view[key] for key in ("weight_kg", "bp_systolic", "bp_diastolic")
+                           if view.get(key) is not None and old.get(key) != view[key]}
+                if changed:
+                    if any(key.startswith("bp_") for key in changed):
+                        changed.update({key: view[key] for key in ("bp_systolic", "bp_diastolic")})
+                    text = message(session["language"], "Corrected reading: ", "सुधारा हुआ माप: ",
+                                   "સુધારેલું માપ: ") + self.measurement_readback(changed, session["language"]) + " " + text
             if plan.new_patient:
                 text = message(session["language"], "New patient. ", "नया मरीज। ", "નવા દર્દી. ") + text
         else:
@@ -604,9 +747,7 @@ class Service:
                 "Mark complete?" if plan.intent == "complete_task" else f"Move to {plan.target_date}?",
                 "पूरा चिन्हित करें?" if plan.intent == "complete_task" else f"नई तारीख {plan.target_date} करें?",
                 "પૂર્ણ ચિહ્નિત કરવું?" if plan.intent == "complete_task" else f"નવી તારીખ {plan.target_date} કરવી?")
-        if missing:
-            text = collection_question(asked_field, session["language"])
-        else:
+        if not missing:
             text += message(session["language"], " Say confirm to save, or state a correction.",
                             " सही हो तो पुष्टि करें, या सुधार बताएं।", " સાચું હોય તો પુષ્ટિ કરો, અથવા સુધારો જણાવો.")
         with self.store.connect() as db:
@@ -621,10 +762,14 @@ class Service:
                         (draft_id, session["id"], revision, plan.model_dump_json(), source, "pending", stage, asked_field))
                 except sqlite3.IntegrityError as exc:
                     raise HTTPException(409, "A report is already in progress. Retrieve the current draft.") from exc
+            db.execute("""INSERT OR REPLACE INTO draft_dialogue(draft_id,prompt,asked_concern)
+                VALUES(?,?,?)""", (draft_id, text if missing else None,
+                    int(asked_field == "concern" or bool(pending and pending.get("asked_concern")))))
         if plan.patient_id:
             self.store.set_focus(session["id"], plan.patient_id)
         return self.reply(session, text, state=stage, draft_id=draft_id, revision=revision,
-                          proposed=plan.model_dump(mode="json"), missing_fields=missing, asked_field=asked_field)
+                          proposed=plan.model_dump(mode="json"), missing_fields=missing, asked_field=asked_field,
+                          question_source=("evon" if question else "fallback") if missing else None)
 
     def draft_patient(self, plan, context):
         if plan.new_patient:

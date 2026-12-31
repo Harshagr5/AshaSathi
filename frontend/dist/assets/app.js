@@ -329,7 +329,7 @@
     $('draft-status').textContent = collecting ? 'In progress · unsaved' : 'Awaiting confirmation';
     const p=state.draft.proposed, visit=p.visit;
     const nextField = {
-      observations: 'Visit observations', blood_pressure: 'Blood pressure', repeat_bp: 'Repeat both BP numbers',
+      concern: 'More about the concern', observations: 'Visit observations', blood_pressure: 'Blood pressure', repeat_bp: 'Repeat both BP numbers',
       bp_systolic: 'Upper BP number', bp_diastolic: 'Lower BP number', weight_kg: 'Weight in kg'
     }[state.draft.asked_field];
     const progress = collecting && nextField
